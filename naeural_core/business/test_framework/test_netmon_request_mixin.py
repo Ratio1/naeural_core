@@ -138,7 +138,18 @@ class TestNetworkMonitorRequestMixin(unittest.TestCase):
     alert, lost = requester._supervisor_check()
     self.assertTrue(alert)
     self.assertEqual({name: row["last_seen_sec"] for name, row in lost.items()}, {"shared": 90, "c": 75})
-    ages.update(a=0, c=1)
+    ages['b'] = 80  # Both workers with the shared alias are now offline.
+    for third_alias in ('third', 'a'):  # A separate worker can also have another worker's address as its label.
+      with self.subTest(third_alias=third_alias):
+        request_aliases['c'] = third_alias
+        _, lost = requester._supervisor_check()
+        third_key = 'third' if third_alias == 'third' else 'c'
+        self.assertEqual(lost, {
+          'a': {'last_seen_sec': 90, 'uptime_sec': '1m'},
+          'b': {'last_seen_sec': 80, 'uptime_sec': '1m'},
+          third_key: {'last_seen_sec': 75, 'uptime_sec': '1m'},
+        })  # Every overdue worker retains its own details, independent of the order in which it was observed.
+    ages.update(a=0, b=1, c=1)
     self.assertEqual(requester._add_to_history()[0]["shared"]["address"], "a")  # Recovery can change the display winner.
     self.assertEqual(requester._supervisor_check(), (False, {}))
 

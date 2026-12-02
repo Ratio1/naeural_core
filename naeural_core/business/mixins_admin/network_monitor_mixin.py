@@ -1,3 +1,4 @@
+from collections import Counter
 from math import isfinite
 
 # TODO: move all string to ratio1
@@ -148,6 +149,7 @@ class _NetworkMonitorMixin:
     """Report previously active peers whose last observation exceeded the alert threshold.
 
     Optional diagnostics and resource data can be unavailable for an offline peer.
+    Simultaneous outages use addresses when display aliases would be ambiguous.
 
     Parameters
     ----------
@@ -162,7 +164,8 @@ class _NetworkMonitorMixin:
     --------
     >>> alert, nodes = supervisor._supervisor_check()  # doctest: +SKIP
     """
-    is_alert, nodes = False, {}
+    outages = {}  # Preserve one independent observation per address until all alert labels are known.
+    alias_counts = Counter()
     for addr in list(self.__active_nodes):
       last_seen_ago = self._last_seen_for_alert(addr)
       if last_seen_ago is None:
@@ -173,15 +176,15 @@ class _NetworkMonitorMixin:
           uptime_sec = self.netmon.network_node_uptime(addr=addr, as_str=True)
         except Exception:
           uptime_sec = None  # Resource and uptime readers cannot cancel an observed outage.
-        is_alert = True
         if self.cfg_log_info:
           # The aggregate uses unprefixed keys and may omit an unusable node altogether.
           status = self.__history[-1].get(self.bc.maybe_remove_prefix(addr)) if self.__history else None
           self.P(f"Found issue with {addr} ({eeid}), last seen {last_seen_ago}s ago. Status: {status}")
-        nodes[eeid] = {
+        alias_counts[eeid] += 1  # Only peers in this alert can make a shared display alias ambiguous.
+        outages[addr] = (eeid, {
             'last_seen_sec' : round(last_seen_ago, 1),
             'uptime_sec' : uptime_sec,
-        }
+        })
         self.__lost_nodes[addr] += 1
       else:
         if addr in self.__lost_nodes:
@@ -204,7 +207,13 @@ class _NetworkMonitorMixin:
       ))
       #endif
     #endfor clean lost nodes after a while
-    return is_alert, nodes    
+    nodes = {}
+    for addr in sorted(outages):  # Give payloads and operator messages a stable order.
+      alias, details = outages[addr]
+      # Reserve all alerted addresses so another peer's alias cannot overwrite or impersonate one.
+      key = addr if alias_counts[alias] > 1 or alias in outages else alias
+      nodes[key] = details
+    return bool(nodes), nodes
     
   
   def _get_rankings(self):

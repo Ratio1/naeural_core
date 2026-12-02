@@ -80,6 +80,13 @@ class ConfigCommandHandlers:
       operation = dict(operation, action="start")  # Reuse the existing supervised plugin restart and reports.
       delta_config_stream[OPERATION_KEY] = operation
     elif operation is not None:
+      if operation.get("action") == "check_volume_capacity_v1":
+        if not self.dct_config_streams.get(stream_name):
+          # Only the target of an authenticated, already-stopped retirement can answer the read-only probe.
+          lifecycle.inspect_volume_capacity(stream_name, operation, sender_addr, validated_command,
+                                            getattr(ct, "DEPLOYMENT_VOLUME_PROBE", None), self.log.get_data_folder,
+                                            self.owner.bc.sign)
+        return
       if operation.get("action") in ("retire", "inspect_worker_v1", "retire_worker_v1"):
         def get_current():
           return self.dct_config_streams.get(stream_name, {})

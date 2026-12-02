@@ -157,6 +157,34 @@ class DeploymentLifecycleTest(unittest.TestCase):
         self.lifecycle.admit(config(), sender, valid)
     self.assertFalse(os.path.exists(self.path))
 
+  def test_volume_samples_require_the_verified_stopped_attempt_and_expire(self):
+    attempt = config("retire", attempt="retire")["DEEPLOY_OPERATION"] | {"job_id": 7}
+    self.lifecycle.admit({"NAME": "app", "PLUGINS": [], "DEEPLOY_OPERATION": attempt}, "oracle", True)
+    command = attempt | {"action": "check_volume_capacity_v1", "node_addr": "node", "volume_rows": [["container"]]}
+    measure = Mock(return_value=("layout", True))
+    def probe(payload=command, sender="oracle", validated=True):
+      self.lifecycle.inspect_volume_capacity("app", payload, sender, validated, measure, lambda: "/data",
+                                            lambda d, **kw: d.update(EE_SENDER="node", EE_SIGN="test"))
+    probe()  # A retirement still in progress cannot issue a proof.
+    self.publish()
+    for payload, sender, validated in ((command, "other", True), (command, "oracle", False),
+                                      (command | {"revision": 99}, "oracle", True),
+                                      (command | {"job_id": 8}, "oracle", True),
+                                      (command | {"node_addr": "peer"}, "oracle", True)):
+      probe(payload, sender, validated)
+    measure.assert_not_called()
+    with patch.object(module.time, "time", return_value=1000):
+      probe()
+      result = self.lifecycle.volume_capacity_observations()
+      self.assertEqual(result["layout"]["fits"], True)
+      self.assertEqual(result["layout"]["checked_at"], 1000)
+      self.assertEqual(self.lifecycle.volume_capacity_observations(), {})  # A new frame requires new evidence.
+      probe()
+    self.assertEqual(self.lifecycle.volume_capacity_observations(), {})  # The expired observation was dropped.
+    probe()
+    self.lifecycle.admit(config("start", attempt="deploy", revision=2), "oracle", True)
+    self.assertEqual(self.lifecycle.volume_capacity_observations(), {})  # A start supersedes the retired state.
+
   def test_abort_survives_restart_and_rejects_late_start(self):
     self.lifecycle.admit(config("stop"), "oracle", True)
     restored = DeploymentLifecycle(self.path, "node")

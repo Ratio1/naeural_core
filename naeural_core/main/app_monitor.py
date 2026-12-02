@@ -14,6 +14,7 @@ from naeural_core.utils.sys_mon import SystemMonitor
 from naeural_core import constants as ct
 
 from naeural_core.main.geoloc import GeoLocator
+from naeural_core.business.deployment_lifecycle import SERVICE_KEY
 
 MAX_LOG_SIZE = 10_000
 
@@ -635,6 +636,10 @@ class ApplicationMonitor(DecentrAIObject):
     
     total_time = self.owner.running_time
     timestamp = self.log.now_str(nice_print=False)
+    # Consume observations before stamping this frame. Only opaque layout digests leave the worker.
+    shmem = getattr(self.owner, "_app_shmem", {})
+    service = shmem.get(SERVICE_KEY) if isinstance(shmem, dict) else None
+    volume_samples = service.volume_capacity_observations() if service is not None else {}
     current_time = self.log.now_str(nice_print=True, short=False) # leave with milis - modify downstream if necessary
 
     n_payloads = self.dct_curr_nr[ct.NR_PAYLOADS]
@@ -858,6 +863,8 @@ class ApplicationMonitor(DecentrAIObject):
     process_tags(location_datacenter_tags)
     # End Node Tags
 
+    if volume_samples:
+      dct_status["DEPLOYMENT_VOLUME_CAPACITY_V1"] = volume_samples  # Full and compressed direct heartbeats.
     dct_ext_status = {    
       ct.HB.TIMERS            : str_timers,
     }

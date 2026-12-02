@@ -326,6 +326,7 @@ class DeploymentLifecycle:
     self._refused = {}
     # The log method start() receives; publish() reports a refused snapshot through it.
     self._report = None
+    self._volume_capacity_samples = {}  # One short-lived boolean per sampled layout, outside the signed journal.
     self._last_repair_inspection_by_job = {}  # A slow inspection only throttles another probe of the same job.
     # Keep the latest signed report and its outstanding recipients for active readiness and source updates.
     self._source_delivery = {}
@@ -1050,6 +1051,85 @@ class DeploymentLifecycle:
       evidence = {"parent_operation_id": parent, "challenge": challenge, "order_digest": digest, "config_seal_hash": seal_hash,
                   "git_commit": commit, "job_id": job_id}
       retire_current(current, dict(operation, action="retire"), evidence)
+
+  def inspect_volume_capacity(self, name, operation, sender, validated, measure, data_folder, sign):
+    """Sample prospective volume backing for the coordinator of a stopped deployment.
+
+    Parameters
+    ----------
+    name, sender : str
+      Pipeline name and authenticated sender.
+    operation : dict
+      Stopped attempt identity, worker and prospective storage layout.
+    validated : bool
+      Transport authentication result.
+    measure, data_folder, sign : callable
+      Edge-owned sampler, worker data directory accessor and worker signing function.
+
+    Returns
+    -------
+    None
+      Queues at most one observation per immutable layout for the next heartbeat.
+
+    Examples
+    --------
+    >>> journal.inspect_volume_capacity("app", {}, None, False, None, None, None)
+    """
+    if not validated or not callable(measure) or operation.get("coordinator") != sender:
+      return
+    oid = operation.get("operation_id")
+    if not isinstance(oid, str) or operation.get("node_addr") != self.node_addr or operation.get("attempt") != "retire":
+      return
+    key = oid + "|retire"
+    with self.lock:
+      prior = self.records.get(key)
+      if (not prior or not prior.get("active") or prior["status"] != "stopped" or prior["app_id"] != name
+          or prior["coordinator"] != sender or prior["revision"] != operation.get("revision")
+          or prior.get("job_id") != operation.get("job_id")):
+        return  # A signed command alone is not evidence that this worker retired the intended job.
+    rows = operation.get("volume_rows")
+    if not isinstance(rows, list) or not rows or len(json.dumps(rows)) > 65536:
+      return  # Bound filesystem inspection and the payload accepted by this optional probe.
+    try:
+      observed = time.time()  # Bind freshness to disk inspection, even if a command arrives during a heartbeat.
+      digest, fits = measure(data_folder(), name, self.node_addr, oid, rows)
+      proof = dict(layout=digest, checked_at=observed, fits=fits)
+      sign(proof, add_data=True, use_digest=True)  # Legacy heartbeat shadow mode does not enforce sender signatures.
+    except Exception:
+      return  # Missing paths or an unsupported layout leave the coordinator's deadline in control.
+    with self.lock:
+      if self.records.get(key) is not prior or not prior.get("active"):
+        return  # A start or supersession during filesystem I/O invalidates the sample.
+      if len(self._volume_capacity_samples) >= 64 and digest not in self._volume_capacity_samples:
+        self._volume_capacity_samples.pop(next(iter(self._volume_capacity_samples)))
+      self._volume_capacity_samples[digest] = (key, proof)
+
+  def volume_capacity_observations(self):
+    """Consume fresh operation-scoped storage observations for a direct heartbeat.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      Opaque layout digests with observation times and boolean outcomes.
+
+    Examples
+    --------
+    >>> journal.volume_capacity_observations()
+    {}
+    """
+    if not self._volume_capacity_samples or not self.lock.acquire(blocking=False):
+      return {}  # Do not delay the heartbeat behind journal or worker cleanup I/O.
+    try:
+      samples, self._volume_capacity_samples = self._volume_capacity_samples, {}
+      now = time.time()
+      return {digest: proof for digest, (key, proof) in samples.items()
+              if 0 <= now - proof["checked_at"] <= 60 and self.records.get(key, {}).get("active")}
+    finally:
+      self.lock.release()
 
   def retire(self, name, current_config, operation, sender, validated, repair_evidence=None):
     """Bind a retirement to the exact prior revision before stopping anything.

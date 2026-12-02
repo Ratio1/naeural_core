@@ -1,7 +1,9 @@
 import os
 import shutil
 import subprocess
-from naeural_core.utils.process_credentials import child_environment, credential_env_names, launch_with_tunnel_token, redact_command
+from naeural_core.utils.process_credentials import (
+  child_environment, credential_env_names, launch_with_tunnel_token, redact_command, redact_environment_value,
+)
 import tempfile
 import psutil
 
@@ -1559,6 +1561,9 @@ class BaseWebAppPlugin(
       # endfor os.walk
     # endif src_dir is not None
 
+    # Keep both values if the app supplies a different credential under an inherited credential name.
+    snapshot_credentials = [scope[key] for scope in (os.environ, self.prepared_env, self.base_env)
+                            for key in credential_env_names(scope)]
     # Diagnostics can retain ordinary settings without persisting the real process environment.
     for filename, environment in ((".env", self.prepared_env), (".start_env_used", self.prepared_env),
                                   (".setup_env_used", self.base_env)):
@@ -1568,7 +1573,7 @@ class BaseWebAppPlugin(
         for key, value in environment.items():
           if key not in sensitive:
             # Mask parent and app-scoped credentials even if a diagnostic key uses an alias.
-            stream.write(f"{key}={self._redact_tunnel_command_for_log(str(value))}\n")
+            stream.write(f"{key}={redact_environment_value(str(value), snapshot_credentials)}\n")
 
     # now cleanup the download folder if it exists
     downloaded_assets_path = self.os_path.join(self.get_output_folder(), 'downloaded_assets', self.plugin_id)

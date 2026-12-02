@@ -24,6 +24,8 @@ CREDENTIAL_ENV_NAMES = frozenset({
 })
 REDACTED = "[REDACTED]"
 _KEYWORDS = ("TOKEN", "SECRET", "KEY", "PASS")
+# One to three characters often occur incidentally in executable paths, home directories and other settings.
+_SHORT_CREDENTIAL_LENGTH = 3
 # Option suffixes cover application-specific prefixes while leaving options such as --token-file visible.
 _SECRET_OPTION = r"(?:--(?:[a-z0-9]+[-_])*(?:token|password|pass|secret|(?:api|access|secret)[-_]key)|authtoken|add-authtoken)"
 _SECRET_FLAG = re.compile(_SECRET_OPTION, re.IGNORECASE)
@@ -70,11 +72,44 @@ def credential_env_names(environment):
                    if name.upper() in CREDENTIAL_ENV_NAMES or any(word in name.upper() for word in _KEYWORDS))
 
 
+def _environment_contains_credential(value, secret):
+  """Recognize a known credential in an environment value.
+
+  Short credentials match between non-alphanumeric boundaries. Longer
+  credentials match as case-sensitive literal substrings.
+
+  Parameters
+  ----------
+  value, secret : str
+    Environment value and a nonempty known credential to compare.
+
+  Returns
+  -------
+  bool
+    Whether the setting contains a recognizable copy of the credential.
+
+  Examples
+  --------
+  >>> _environment_contains_credential("route/x/end", "x")
+  True
+  >>> _environment_contains_credential("example", "x")
+  False
+  """
+  # A literal search handles ordinary-length credentials and quickly excludes most short candidates.
+  if secret not in value:
+    return False
+  if len(secret) > _SHORT_CREDENTIAL_LENGTH:
+    return True
+  # [^\W_] denotes a Unicode letter or digit. Punctuation such as an underscore separates components.
+  return re.search(r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])", value) is not None
+
+
 def child_environment(environment, extra_values=()):
   """Copy only environment settings safe for an unrelated child process.
 
-  A setting containing the complete value of a named credential is private
-  even when it embeds that value in a larger string.
+  Remove named credentials, aliases and values embedding a credential.
+  For one to three characters, recognize a complete component so ordinary
+  words containing the same characters can still reach the child.
 
   Parameters
   ----------
@@ -96,8 +131,10 @@ def child_environment(environment, extra_values=()):
   Notes
   -----
   Named credential variables are removed even if empty. Empty credential
-  values do not match unrelated variables. Nonempty values are compared as
-  literal case-sensitive substrings, including inside other settings.
+  values do not match unrelated variables. Matching is case-sensitive.
+  A short credential bounded by punctuation or whitespace is withheld,
+  even in an ordinary setting. Inside an alphanumeric word the same text
+  could be an incidental match or a concatenated copy.
   """
   # Identify all named credentials once so ordinary keys need only a literal value check.
   names = credential_env_names(environment)
@@ -105,9 +142,40 @@ def child_environment(environment, extra_values=()):
   values = {environment[name] for name in names if environment[name]}
   # The explicitly scoped tunnel secret may occur under an otherwise ordinary name.
   values.update(value for value in extra_values if isinstance(value, str) and value)
-  # Use exact, case-sensitive substrings. Patterns or partial credential matches could drop unrelated settings.
+  # Both inherited and scoped credentials receive the same copy and component checks.
   return {name: value for name, value in environment.items()
-          if name not in names and not any(secret in value for secret in values)}
+          if name not in names and not any(_environment_contains_credential(value, secret) for secret in values)}
+
+
+def redact_environment_value(value, credentials):
+  """Render one environment value for a diagnostic snapshot.
+
+  Preserve ordinary words that overlap a short credential. Apply the
+  command redactor to recognizable credentials and structured secret fields.
+
+  Parameters
+  ----------
+  value : str
+    String about to be written in a diagnostic environment snapshot.
+  credentials : iterable of str
+    Known parent and application credentials, including values sharing a name.
+
+  Returns
+  -------
+  str
+    Display value with sensitive material redacted.
+
+  Examples
+  --------
+  >>> redact_environment_value("ordinary", ["o"])
+  'ordinary'
+  """
+  # Keep the existing diagnostic treatment of longer literals, including case variants.
+  literals = (secret for secret in credentials if isinstance(secret, str) and secret and (
+    len(secret) > _SHORT_CREDENTIAL_LENGTH or _environment_contains_credential(value, secret)
+  ))
+  # The diagnostic still masks credential assignments, command options and URL user information.
+  return redact_command(value, {}, extra_values=literals)
 
 
 def redact_command(command, environment, extra_values=()):

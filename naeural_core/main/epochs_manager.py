@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from collections import defaultdict, deque
 from copy import deepcopy
 from threading import Lock
-from time import time, sleep
+from time import monotonic, time, sleep
 
 
 from naeural_core import constants as ct
@@ -216,6 +216,7 @@ class EpochsManager(Singleton):
     
     # Readers capture one generation, including its successful publication time.
     self.__stats_snapshot = (None, None)
+    self.__next_row_warning = 0  # A single failed metadata reader can recur on each refresh.
     self.__last_stats_attempt = None  # Throttle failed builds without refreshing the age of good data.
     self.__stats_started = time()  # Track a stalled first build as well as old snapshots.
     self.__last_stats_warning = 0
@@ -2169,34 +2170,37 @@ class EpochsManager(Singleton):
       start_epoch = max(1, current_epoch - NR_HIST)
       certainty = self.get_self_supervisor_capacity(as_float=True, start_epoch=start_epoch)
       oracle_state = None if light else self.get_oracle_state()
+      observed_at = self.get_current_date()  # One clock reading belongs to the whole generation.
       for node_addr in list(self.__data):  # Node registration may run during this build.
         try:
           is_online = self.owner.network_node_is_online(
-            node_addr, dt_now=self.get_current_date()
+            node_addr, dt_now=observed_at
           )
           node_version = self.owner.network_node_version(node_addr)
           if online_only and not is_online:
               continue
           dt_netmon_last_seen = self.owner.network_node_last_seen(
             node_addr, 
-            dt_now=self.get_current_date(),
+            dt_now=observed_at,
             as_sec=False
           )
           last_seen_ago = self.owner.network_node_last_seen(
             node_addr, 
-            dt_now=self.get_current_date(),
+            dt_now=observed_at,
             as_sec=True
           )
+          # Isolate all node metadata access, including identity and displayed liveness.
+          netmon_last_seen = self.date_to_str(dt_netmon_last_seen) if dt_netmon_last_seen is not None else 'N/A'
+          last_seen_text = self.log.elapsed_to_str(last_seen_ago)
+          node_name = self.get_node_name(node_addr)
+          eth_addr = self.owner.node_address_to_eth_address(node_addr)
           if light:
-            netmon_last_seen = self.date_to_str(dt_netmon_last_seen) if dt_netmon_last_seen is not None else 'N/A'
-            node_name = self.get_node_name(node_addr)
-            eth_addr = self.owner.node_address_to_eth_address(node_addr)
             stats[node_addr] = {
               'eth_addr' : eth_addr,
               'alias' : node_name,
               'ver' : node_version,
               'last_state' : netmon_last_seen,
-              'last_seen_ago' : self.log.elapsed_to_str(last_seen_ago),
+              'last_seen_ago' : last_seen_text,
               'is_online' : is_online,
             }
             continue
@@ -2229,15 +2233,14 @@ class EpochsManager(Singleton):
               'debug_device_id' : debug_device_id,
             }
           # end DEBUG
-        except Exception:
-          # Historical nodes without telemetry cannot contribute metadata. A known node's failed lookup
-          # instead invalidates this rebuild so a partial generation cannot replace the last good one.
-          if light or not self.owner.network_node_info_available(node_addr):
-            continue
-          raise
+        except Exception as exc:
+          # Only reads of this node's metadata are isolated. Epoch and refresh invariants still fail the generation.
+          now = monotonic()
+          if not light and now >= self.__next_row_warning:
+            self.__next_row_warning = now + 60
+            self.P(f"Unavailable statistics metadata for {node_addr} ({type(exc).__name__})", color='y')
+          continue
 
-        netmon_last_seen = self.date_to_str(dt_netmon_last_seen) if dt_netmon_last_seen is not None else 'N/A'
-        node_name = self.get_node_name(node_addr)
         dct_epochs = self.get_node_epochs(node_addr, as_list=False, autocomplete=True) or defaultdict(int)
         
         # current epoch hb data
@@ -2298,7 +2301,6 @@ class EpochsManager(Singleton):
         prev_epoch = self.get_time_epoch() - 1
         first_seen = self.__data[node_addr][EPCT.FIRST_SEEN]
         last_seen = self.__data[node_addr][EPCT.LAST_SEEN]
-        eth_addr = self.owner.node_address_to_eth_address(node_addr)
         if nr_eps != prev_epoch:
           msg = "Epochs mismatch for node: {} - total {} vs prev {}".format(
             node_addr, nr_eps, prev_epoch
@@ -2314,7 +2316,7 @@ class EpochsManager(Singleton):
           'alias' : node_name,
           'ver' : node_version,
           'last_state' : netmon_last_seen,
-          'last_seen_ago' : self.log.elapsed_to_str(last_seen_ago),
+          'last_seen_ago' : last_seen_text,
           'is_online' : is_online,
           'non_zero' : non_zero,
           'overall_availability' : avail,

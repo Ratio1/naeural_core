@@ -1,8 +1,10 @@
 """Keep inherited credentials out of unrelated subprocesses and command logs."""
 
+import logging
 import os
 import re
 import subprocess
+import sys
 
 
 CREDENTIAL_ENV_NAMES = frozenset({
@@ -26,6 +28,8 @@ REDACTED = "[REDACTED]"
 _KEYWORDS = ("TOKEN", "SECRET", "KEY", "PASS")
 # One to three characters often occur incidentally in executable paths, home directories and other settings.
 _SHORT_CREDENTIAL_LENGTH = 3
+# At most one diagnostic per essential path and outcome is needed in each node process.
+_PATH_NOTICES = set()
 # Option suffixes cover application-specific prefixes while leaving options such as --token-file visible.
 _SECRET_OPTION = r"(?:--(?:[a-z0-9]+[-_])*(?:token|password|pass|secret|(?:api|access|secret)[-_]key)|authtoken|add-authtoken)"
 _SECRET_FLAG = re.compile(_SECRET_OPTION, re.IGNORECASE)
@@ -104,6 +108,51 @@ def _environment_contains_credential(value, secret):
   return re.search(r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])", value) is not None
 
 
+def _system_child_path(name):
+  """Obtain an essential path independently of the environment being filtered.
+
+  On POSIX, use the running interpreter and the platform search path for
+  PATH, or the effective user's account record for HOME.
+
+  Parameters
+  ----------
+  name : str
+    The essential setting, PATH or HOME.
+
+  Returns
+  -------
+  str or None
+    Absolute, searchable directories, or None when no such source is available.
+
+  Examples
+  --------
+  >>> isinstance(_system_child_path("PATH"), (str, type(None)))
+  True
+  """
+  # Windows account lookup and default PATH have different sources and trust rules.
+  if os.name != "posix":
+    return None
+  if name == "HOME":
+    try:
+      # Use the effective account, independently of HOME and shell expansion.
+      import pwd
+      directories = (pwd.getpwuid(os.geteuid()).pw_dir,)
+    except (ImportError, KeyError, OSError):
+      # Containers can run under a numeric user without an account entry.
+      return None
+  else:
+    # Keep the active Python environment usable even when its interpreter is outside the platform search path.
+    interpreter_dir = os.path.dirname(sys.executable or "")
+    directories = os.defpath.split(os.pathsep)
+    # A literal path separator in the interpreter directory would introduce spurious search entries.
+    if os.pathsep not in interpreter_dir:
+      directories.insert(0, interpreter_dir)
+  # Relative or inaccessible entries cannot provide a reliable working directory for this process.
+  usable = (path for path in directories if isinstance(path, str) and os.path.isabs(path) and os.path.isdir(path)
+            and os.access(path, os.X_OK, effective_ids=os.access in os.supports_effective_ids))
+  return os.pathsep.join(dict.fromkeys(usable)) or None
+
+
 def child_environment(environment, extra_values=()):
   """Copy only environment settings safe for an unrelated child process.
 
@@ -134,7 +183,9 @@ def child_environment(environment, extra_values=()):
   values do not match unrelated variables. Matching is case-sensitive.
   A short credential bounded by punctuation or whitespace is withheld,
   even in an ordinary setting. Inside an alphanumeric word the same text
-  could be an incidental match or a concatenated copy.
+  could be an incidental match or a concatenated copy. When a supplied PATH
+  or HOME contains a short credential component, rebuild that setting from
+  independent system sources. Omit it if a safe default is unavailable.
   """
   # Identify all named credentials once so ordinary keys need only a literal value check.
   names = credential_env_names(environment)
@@ -143,11 +194,29 @@ def child_environment(environment, extra_values=()):
   # The explicitly scoped tunnel secret may occur under an otherwise ordinary name.
   values.update(value for value in extra_values if isinstance(value, str) and value)
   # Both inherited and scoped credentials receive the same copy and component checks.
-  return {name: value for name, value in environment.items()
-          if name not in names and not any(_environment_contains_credential(value, secret) for secret in values)}
+  child = {name: value for name, value in environment.items()
+           if name not in names and not any(_environment_contains_credential(value, secret) for secret in values)}
+  # Only recover a present essential setting that was actually filtered.
+  for name in ("PATH", "HOME"):
+    if name not in environment or name in child:
+      continue
+    # A short component can collide with public directory names. Discard the whole supplied value.
+    if any(len(secret) <= _SHORT_CREDENTIAL_LENGTH and _environment_contains_credential(environment[name], secret)
+           for secret in values):
+      replacement = _system_child_path(name)
+      # An independent default can contain a public short component, but never export an exact or longer credential.
+      if replacement and replacement not in values and not any(
+          secret in replacement for secret in values if len(secret) > _SHORT_CREDENTIAL_LENGTH):
+        child[name] = replacement
+    # Report only the affected setting and outcome, once each, including unsupported platform/account lookups.
+    outcome = "rebuilt from system settings" if name in child else "omitted"
+    if (name, outcome) not in _PATH_NOTICES:
+      _PATH_NOTICES.add((name, outcome))
+      logging.getLogger(__name__).warning("Child environment %s %s after credential filtering.", name, outcome)
+  return child
 
 
-def redact_environment_value(value, credentials):
+def redact_environment_value(value, credentials, name=None):
   """Render one environment value for a diagnostic snapshot.
 
   Preserve ordinary words that overlap a short credential. Apply the
@@ -159,6 +228,8 @@ def redact_environment_value(value, credentials):
     String about to be written in a diagnostic environment snapshot.
   credentials : iterable of str
     Known parent and application credentials, including values sharing a name.
+  name : str, optional
+    Setting name used to verify a public system path before writing it.
 
   Returns
   -------
@@ -171,9 +242,14 @@ def redact_environment_value(value, credentials):
   'ordinary'
   """
   # Keep the existing diagnostic treatment of longer literals, including case variants.
-  literals = (secret for secret in credentials if isinstance(secret, str) and secret and (
+  literals = {secret for secret in credentials if isinstance(secret, str) and secret and (
     len(secret) > _SHORT_CREDENTIAL_LENGTH or _environment_contains_credential(value, secret)
-  ))
+  )}
+  # A snapshot can supply dotenv to the app. Preserve a verified system path containing a public short component.
+  if (name in ("PATH", "HOME") and any(len(secret) <= _SHORT_CREDENTIAL_LENGTH for secret in literals)
+      and value == _system_child_path(name)):
+    # Continue redacting a full-value alias or a longer credential anywhere in the system setting.
+    literals = {secret for secret in literals if secret == value or len(secret) > _SHORT_CREDENTIAL_LENGTH}
   # The diagnostic still masks credential assignments, command options and URL user information.
   return redact_command(value, {}, extra_values=literals)
 

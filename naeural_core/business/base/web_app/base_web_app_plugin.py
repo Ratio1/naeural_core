@@ -1573,7 +1573,7 @@ class BaseWebAppPlugin(
         for key, value in environment.items():
           if key not in sensitive:
             # Mask parent and app-scoped credentials even if a diagnostic key uses an alias.
-            stream.write(f"{key}={redact_environment_value(str(value), snapshot_credentials)}\n")
+            stream.write(f"{key}={redact_environment_value(str(value), snapshot_credentials, name=key)}\n")
 
     # now cleanup the download folder if it exists
     downloaded_assets_path = self.os_path.join(self.get_output_folder(), 'downloaded_assets', self.plugin_id)

@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 from unittest import mock
-from naeural_core.utils.process_credentials import child_environment, credential_env_names, redact_command
+from naeural_core.utils.process_credentials import child_environment, credential_env_names, redact_command, redact_environment_value
 
 
 def _load_capture_manager_module():
@@ -578,8 +579,69 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     # Long credentials stay protected inside words even when they collide with a short credential too.
     inherited.update(ANOTHER_PASS="abcd", MIXED="foodabcde", WORD_OVERLAP="amazed")
     self.assertEqual(child_environment(inherited, extra_values=("q+",)), dict(ordinary, WORD_OVERLAP="amazed"))
-    # Even standard path names must exclude exact copies and complete credential components.
-    self.assertEqual(child_environment({"PATH": "/opt/o/bin", "HOME": "o", "EE_GITVER": "o"}), {})
+    # Other path-shaped settings must exclude exact copies and complete credential components.
+    self.assertEqual(child_environment({"CUSTOM_PATH": "/opt/o/bin", "PROFILE": "o", "EE_GITVER": "o"}), {})
+
+  @unittest.skipUnless(os.name == "posix", "POSIX account and executable paths")
+  def test_child_rebuilds_essential_paths_from_independent_sources(self):
+    """Keep process paths usable when a short credential is a complete component.
+
+    The account home has a directory name that matches a credential.
+    The supplied paths include a separate longer credential.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestTunnelShutdownHardening().test_child_rebuilds_essential_paths_from_independent_sources()
+    """
+    # Recreate an account directory whose user name happens to match a short configured credential.
+    with tempfile.TemporaryDirectory() as folder:
+      account_home = pathlib.Path(folder, "bin")
+      account_home.mkdir()
+      account = SimpleNamespace(pw_dir=str(account_home))
+      # Both inherited paths contain a short component and an unrelated, longer private value.
+      supplied = {"EE_MQTT": "bin", "APP_TOKEN": "fixture-long-credential",
+                  "PATH": "/fixture-long-credential/tools:/usr/bin:/bin", "HOME": "/fixture-long-credential/bin",
+                  "ORIGINAL_PATH": "/usr/bin:/bin", "DIRECT_ALIAS": "bin"}
+      module = "naeural_core.utils.process_credentials"
+      with mock.patch("pwd.getpwuid", return_value=account) as lookup, mock.patch(module + "._PATH_NOTICES", set()):
+        # A retry uses the same fixed name-only diagnostics once per action.
+        with self.assertLogs(module, level="WARNING") as notices:
+          clean = child_environment(supplied)
+          self.assertEqual(child_environment(supplied), clean)
+        self.assertEqual([record.getMessage() for record in notices.records], [
+          "Child environment PATH rebuilt from system settings after credential filtering.",
+          "Child environment HOME rebuilt from system settings after credential filtering.",
+        ])
+        # A rebuilt path can find normal commands and the installed interpreter without copying a private entry.
+        self.assertIsNotNone(shutil.which("sh", path=clean["PATH"]))
+        self.assertIn(os.path.dirname(sys.executable), clean["PATH"].split(os.pathsep))
+        self.assertEqual(clean["HOME"], str(account_home))
+        self.assertNotIn("fixture-long-credential", clean["PATH"])
+        self.assertEqual(set(clean), {"HOME", "PATH"})
+        # Public directories can survive a reload from dotenv, while an alias using the same bytes is still redacted.
+        for key in ("HOME", "PATH"):
+          self.assertEqual(redact_environment_value(clean[key], ["bin"], name=key), clean[key])
+          self.assertNotEqual(redact_environment_value(clean[key], ["bin"], name="OTHER"), clean[key])
+        lookup.assert_called_with(os.geteuid())
+      # Absence never provisions a default. An unknown user cannot supply a trusted home.
+      self.assertEqual(child_environment({"EE_MQTT": "bin"}), {})
+      with mock.patch("pwd.getpwuid", side_effect=KeyError):
+        self.assertEqual(child_environment({"EE_MQTT": "bin", "HOME": "/private/bin"}), {})
+      # A credential matching the independently sourced home in full or as a long substring stays private.
+      with mock.patch("pwd.getpwuid", return_value=account):
+        self.assertEqual(child_environment(dict(supplied, HOME="/private/bin", PRIV_KEY=folder)),
+                         {"PATH": clean["PATH"]})
+      # A long credential alone never provisions a replacement. A long credential in a trusted default also excludes it.
+      self.assertEqual(child_environment({"PATH": "/tools/fixture-value", "EE_MQTT": "fixture-value"}), {})
+      self.assertEqual(child_environment({"PATH": "/usr/bin", "EE_MQTT": "bin", "APP_KEY": "/bin"}), {})
 
   def test_application_snapshots_use_only_safe_settings(self):
     """Keep an explicitly configured app credential in memory and off disk.

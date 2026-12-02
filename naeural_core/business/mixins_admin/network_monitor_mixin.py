@@ -66,32 +66,24 @@ class _NetworkMonitorMixin:
     """
     unavailable = []  # Keep liveness monitoring independent of resource metadata.
     nodes = self.netmon.network_nodes_status(unavailable=unavailable)
+    new_addresses = set()
+    for key, row in nodes.items():
+      addr = row['address']  # A display alias can identify multiple independently observed workers.
+      alias = row.get('eeid')
+      if not isinstance(alias, str) or not alias.strip():
+        row['eeid'] = key  # Use an address when an adapter cannot supply a usable display string.
+      if addr not in self.__active_nodes and row['last_seen_sec'] < self.cfg_supervisor_alert_time:
+        new_addresses.add(addr)  # Account for each peer before choosing the display row for its alias.
+    self.__active_nodes.update(new_addresses)
+    self.__history.append(nodes)  # Keep the full set of usable address rows for ranking and diagnostics.
+
+    processed_nodes = nodes if self.address_as_index else self._convert_dct_from_addr_to_eeid_index(nodes)
     new_nodes = []
-    new_nodes_addr = []
-    self.__history.append(nodes) 
-
-
-    if self.address_as_index:
-      processed_nodes = nodes
-    else:
-      processed_nodes = self._convert_dct_from_addr_to_eeid_index(nodes)
-    
-    current_nodes = list(processed_nodes.keys())
-
-    for node in current_nodes:
-      # node is either the eeid or the addr depending on the index setting
-      addr = processed_nodes[node]['address']
-      if addr not in self.__active_nodes:
-        if processed_nodes[node]['last_seen_sec'] < self.cfg_supervisor_alert_time:
-          eeid = processed_nodes[node].get('eeid') or addr
-          if self.cfg_log_info:
-            self.P("New node {} ({}):\n{}".format(addr, eeid, self.json.dumps(processed_nodes[node], indent=4)))
-          new_nodes.append(eeid)
-          new_nodes_addr.append(addr)
-        #endif
-      #endif
-    #endfor
-    self.__active_nodes.update(new_nodes_addr)
+    for row in processed_nodes.values():
+      if row['address'] in new_addresses:
+        new_nodes.append(row['eeid'])  # Display discoveries follow the same projection as the published rows.
+        if self.cfg_log_info:
+          self.P("New node {} ({}):\n{}".format(row['address'], row['eeid'], self.json.dumps(row, indent=4)))
     for addr in unavailable:
       # Start tracking even a newly observed peer whose optional telemetry has never produced a display row.
       age = self._last_seen_for_alert(addr)
@@ -127,6 +119,31 @@ class _NetworkMonitorMixin:
     except Exception:
       return None  # Continue evaluating other active peers.
 
+  def _node_alias_for_display(self, addr):
+    """Read the optional display alias of an observed address.
+
+    Offline alerts and diagnostic logs still identify a peer when its alias reader is unavailable.
+
+    Parameters
+    ----------
+    addr : str
+      Observed node address.
+
+    Returns
+    -------
+    str
+      Readable alias or the original address.
+
+    Examples
+    --------
+    >>> name = supervisor._node_alias_for_display(addr)  # doctest: +SKIP
+    """
+    try:
+      alias = self.netmon.network_node_eeid(addr=addr)
+      return alias if isinstance(alias, str) and alias.strip() else addr
+    except Exception:
+      return addr  # A display lookup cannot interrupt monitoring of other peers.
+
   def _supervisor_check(self):
     """Report previously active peers whose last observation exceeded the alert threshold.
 
@@ -151,10 +168,7 @@ class _NetworkMonitorMixin:
       if last_seen_ago is None:
         continue  # Preserve earlier observations until a new liveness sample is available.
       if last_seen_ago > self.cfg_supervisor_alert_time:
-        try:
-          eeid = self.netmon.network_node_eeid(addr=addr) or addr
-        except Exception:
-          eeid = addr  # A display alias is optional when reporting a lost peer.
+        eeid = self._node_alias_for_display(addr)  # The outage was established from the address's last observation.
         try:
           uptime_sec = self.netmon.network_node_uptime(addr=addr, as_str=True)
         except Exception:

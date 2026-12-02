@@ -2193,6 +2193,8 @@ class EpochsManager(Singleton):
           netmon_last_seen = self.date_to_str(dt_netmon_last_seen) if dt_netmon_last_seen is not None else 'N/A'
           last_seen_text = self.log.elapsed_to_str(last_seen_ago)
           node_name = self.get_node_name(node_addr)
+          if not isinstance(node_name, str) or not node_name.strip():
+            node_name = node_addr  # Oracle alias filters require text for every included metadata row.
           eth_addr = self.owner.node_address_to_eth_address(node_addr)
           if light:
             stats[node_addr] = {

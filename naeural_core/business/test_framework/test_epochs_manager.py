@@ -754,6 +754,32 @@ class TestEpochsManager(unittest.TestCase):
       self.manager.get_stats(force_refresh=True)
     self.assertEqual(self.manager.get_cached_stats(), good)
 
+  def test_unavailable_display_name_remains_searchable_by_address(self):
+    """Preserve text aliases for the public statistics view.
+
+    An unavailable display value from the local adapter falls back to the node address.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_unavailable_display_name_remains_searchable_by_address()  # doctest: +SKIP
+    """
+    self._build_manager(current_epoch=5)
+    node = self.owner.node_addr
+    self.manager.maybe_update_cached_data(force=True)
+    for alias in (None, " ", {"name": None}, "workshop"):
+      with self.subTest(alias=alias), patch.object(self.owner, 'network_node_eeid', return_value=alias):
+        self.manager.get_stats(force_refresh=True)
+        row = self.manager.get_cached_stats(online_only=True)[node]
+        self.assertEqual(row['alias'], "workshop" if alias == "workshop" else node)
+
   def test_stalled_snapshot_logs_age_once_per_interval_and_recovers(self):
     node = self.owner.node_addr
     row = {'error': None, node: {'tags': []}}

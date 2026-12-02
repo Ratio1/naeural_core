@@ -99,6 +99,49 @@ class TestNetworkMonitorRequestMixin(unittest.TestCase):
     ages.update(remote=1, second=2)
     self.assertEqual(requester._supervisor_check(), (False, {}))
 
+  def test_alias_grouping_preserves_each_address_liveness(self):
+    """Keep distinct liveness observations for peers sharing a display name.
+
+    One peer falls silent while the fresher peer with the same alias stays online.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_alias_grouping_preserves_each_address_liveness()  # doctest: +SKIP
+    """
+    requester = _Requester()
+    requester.cfg_supervisor_alert_time, requester.cfg_log_info, requester.address_as_index = 30, False, False
+    requester.deque, requester.defaultdict = deque, defaultdict
+    _NetworkMonitorMixin.__init__(requester)
+    ages = {"a": 2, "b": 1, "c": 2}
+    request_aliases = {"a": "shared", "b": "shared", "c": {"unavailable": True}}
+    def status(unavailable):
+      return {addr: {"address": addr, "last_seen_sec": age, "eeid": request_aliases[addr], "SCORE": 1}
+              for addr, age in ages.items()}  # Model a local metadata adapter with an unavailable alias.
+    requester.netmon = SimpleNamespace(network_nodes_status=status, network_node_eeid=lambda addr: request_aliases[addr],
+                                       network_node_last_seen=lambda addr, **kwargs: ages[addr],
+                                       network_node_uptime=lambda **kwargs: "1m")
+    rows, discovered = requester._add_to_history()
+    self.assertEqual(set(rows), {"shared", "c"})
+    self.assertEqual(rows["shared"]["address"], "b")  # The freshest address still represents the alias.
+    self.assertEqual(discovered, ["shared", "c"])
+    self.assertEqual(requester.active_nodes, set(ages))  # Include the peer hidden by the display projection.
+    ages.update(a=90, c=75)
+    self.assertEqual(requester._add_to_history()[1], [])  # Display discovery remains deduplicated.
+    alert, lost = requester._supervisor_check()
+    self.assertTrue(alert)
+    self.assertEqual({name: row["last_seen_sec"] for name, row in lost.items()}, {"shared": 90, "c": 75})
+    ages.update(a=0, c=1)
+    self.assertEqual(requester._add_to_history()[0]["shared"]["address"], "a")  # Recovery can change the display winner.
+    self.assertEqual(requester._supervisor_check(), (False, {}))
+
   def test_exec_netmon_request_accepts_prefixed_target_addresses(self):
     requester = _Requester()
 

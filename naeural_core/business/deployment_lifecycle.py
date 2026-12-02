@@ -27,9 +27,10 @@ REPAIR_INSPECTION_INTERVAL = 5
 # Seconds a report write waits for peer confirmation before the next pass retries it.
 PUBLISH_TIMEOUT = 15
 TERMINAL_REPORT_STATES = ("stopped", "failed")
-# Repair the current field at most three times per recipient until its session or the snapshot changes.
+# Pace repairs closely at first, then slowly while a coordinator still owes its receipt.
 SOURCE_REPLAY_LIMIT = 3
 SOURCE_REPLAY_INTERVAL = 30
+SOURCE_COORDINATOR_REPLAY_INTERVAL = 300
 # Shared by lifecycle objects in this interpreter; recreating a journal reader
 # is not evidence that the process owning native plugin threads has exited.
 PROCESS_ID = uuid.uuid4().hex
@@ -1958,7 +1959,7 @@ class DeploymentLifecycle:
     -------
     list of tuple
       Attempt keys, sequences and statuses acknowledged by their coordinators.
-      A failed transfer remains queued up to the repair limit per snapshot and peer session.
+      A failed coordinator transfer remains queued with a longer retry interval after the initial attempts.
 
     Raises
     ------
@@ -2015,9 +2016,16 @@ class DeploymentLifecycle:
       _, key, peer, storage_key, report, recipients, tries = transfer
       # Debiting the budget before calling the setter also bounds failures that raise.
       tries += 1
-      recipients[peer] = (now + SOURCE_REPLAY_INTERVAL, tries, True) if tries < SOURCE_REPLAY_LIMIT else None
-      if setter(storage_key, report, owner=self.node_addr, readonly=True, peers=[peer],
-                include_default_peers=False, timeout=2, max_retries=0, require_target_ack=True):
+      retry_after = SOURCE_REPLAY_INTERVAL if tries < SOURCE_REPLAY_LIMIT else SOURCE_COORDINATOR_REPLAY_INTERVAL
+      needs_retry = tries < SOURCE_REPLAY_LIMIT or peer == report["coordinator"]
+      recipients[peer] = (now + retry_after, min(tries, SOURCE_REPLAY_LIMIT), True) if needs_retry else None
+      info = {}  # Only an installed targeted write can accept a late positive reply from this peer.
+      delivered = setter(storage_key, report, owner=self.node_addr, readonly=True, peers=[peer],
+                         include_default_peers=False, timeout=2, max_retries=0, require_target_ack=True, result_info=info)
+      if not delivered and needs_retry and info.get("outcome") == "unconfirmed":
+        # The target record replaced the previous session's proof before entering its confirmation wait.
+        recipients[peer] = (now + retry_after, min(tries, SOURCE_REPLAY_LIMIT), False)
+      if delivered:
         recipients[peer] = None
         if peer == report["coordinator"] and (report["status"] == "ready" or report["status"] in TERMINAL_REPORT_STATES):
           # A targeted delivery completes the original observation.

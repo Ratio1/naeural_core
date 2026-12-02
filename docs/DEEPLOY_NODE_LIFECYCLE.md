@@ -161,9 +161,11 @@ their confirmed ready snapshot until retirement or stop.
 The node replays the latest signed current field to an intended oracle that
 missed publication, came back online, or whose reported process uptime fell.
 The replay preserves the original sequence, timestamp and history slots.
-It waits for an acknowledgement from that specific oracle and makes up to
-three attempts per snapshot and oracle session. A new observation or a
-returning oracle starts a fresh retry budget.
+It waits for an acknowledgement from that specific oracle. After three attempts
+the worker retries an outstanding coordinator delivery every five minutes.
+Other recipients wait for a new observation or oracle session after three attempts.
+A targeted reply must echo the request ID or its current write stamp. An older
+receiver that echoes only the value cannot establish a fresh targeted receipt.
 The node accepts process uptime from direct heartbeats and fresh authorized
 network summaries. If an older summary omits uptime and the oracle restarts
 after acknowledging but before its disk flush, a restart that never appears

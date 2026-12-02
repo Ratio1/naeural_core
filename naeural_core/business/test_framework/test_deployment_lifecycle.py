@@ -653,6 +653,77 @@ class DeploymentLifecycleTest(unittest.TestCase):
       self.publish()
       self.assertEqual(len(self.writes[2:]), module.SOURCE_REPLAY_LIMIT + 1)
 
+  def test_terminal_receipt_reaches_coordinator_after_prolonged_outage(self):
+    """Deliver the original terminal receipt after three failed sends.
+
+    Advance the publication clock while the coordinator remains in one session.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_terminal_receipt_reaches_coordinator_after_prolonged_outage()  # doctest: +SKIP
+    """
+    pipeline = config("stop")
+    self.lifecycle.admit(pipeline, "oracle", True)
+    self.lifecycle._peer_session = lambda _peer: (True, 20)
+    self.lifecycle._confirmed_peers = lambda _key: ["other"]
+    with patch.object(module.time, "monotonic", return_value=10) as clock:
+      self.publish()
+      current, receipt, _ = self.writes[-1]
+      for _ in range(3):  # Remain online while transport cannot return a receipt.
+        clock.return_value += 30
+        self.publish(succeed=False)
+      attempts = len(self.writes)
+      self.publish()  # A busy plugin loop must leave the paced transfer alone.
+      self.assertEqual(len(self.writes), attempts)
+      clock.return_value += 600  # Recover without a new observation or an offline event.
+      self.publish()
+      self.assertEqual(len(self.writes), attempts + 1)
+      self.assertEqual(self.writes[-1][:2], (current, receipt))
+      self.assertEqual(self.writes[-1][2]["peers"], ["oracle"])
+      clock.return_value += 600
+      self.publish()
+      self.assertEqual(len(self.writes), attempts + 1)  # Durable terminal proof ends replay.
+
+  def test_late_targeted_reply_after_timeout_completes_the_receipt(self):
+    """Accept a positive reply after the targeted wait expires.
+
+    The next publication pass observes the delayed receipt before sending again.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_late_targeted_reply_after_timeout_completes_the_receipt()  # doctest: +SKIP
+    """
+    self.lifecycle.admit(config("stop"), "oracle", True)
+    self.lifecycle._peer_session = lambda _peer: (True, 20)
+    confirmed = ["other"]
+    self.lifecycle._confirmed_peers = lambda _key: confirmed
+    with patch.object(module.time, "monotonic", return_value=10) as clock:
+      self.publish()
+      clock.return_value += module.PUBLISH_TIMEOUT
+      self.publish(succeed=False)  # The target write was sent, but its reply arrived after the wait.
+      count = len(self.writes)
+      confirmed.append("oracle")
+      clock.return_value += module.SOURCE_REPLAY_INTERVAL
+      self.publish()
+      self.assertEqual(len(self.writes), count)
+      self.assertFalse(self.lifecycle._source_delivery)
+
   def test_repair_backoff_preserves_live_report_priority_and_replaces_a_superseded_version(self):
     pipeline = config()
     pipeline["PLUGINS"][0]["SIGNATURE"] = "CONTAINER_APP_RUNNER"
@@ -1378,6 +1449,22 @@ class ChainStoreAcknowledgmentTest(unittest.TestCase):
     self.assertEqual(store.storage["key"][store.CS_CONFIRMATIONS], 2)
 
   def test_target_replay_requires_the_new_targets_acknowledgement(self):
+    """Require proof from the selected peer for an identical rewrite.
+
+    Use a real receiving store to confirm the targeted request with version stamping switched off.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_target_replay_requires_the_new_targets_acknowledgement()  # doctest: +SKIP
+    """
     store = self.make_store()
     confirm = store._ChainStoreBasePlugin__exec_received_confirm
     data = {store.CS_KEY: "key", store.CS_VALUE: "value", store.CS_OWNER: "node"}
@@ -1390,12 +1477,52 @@ class ChainStoreAcknowledgmentTest(unittest.TestCase):
     store.sleep = other_peer
     kwargs = dict(owner="node", peers=["peer2"], include_default_peers=False, timeout=.2, max_retries=0)
     self.assertFalse(store._set_value("key", "value", require_target_ack=True, **kwargs))
+    receiver = _ChainStoreRuntimeHarness("peer2", default_peers=["node"])
+    receiver.get_instance_path = lambda: "receiver"  # Supply the normal plugin identity in the full reply.
     def target_peer(seconds):
       other_peer(seconds)
-      confirm(data, sender="peer2")
+      # Deliver the real store and its full confirmation with the ordering and lean modes disabled.
+      incoming = store._ChainStoreBasePlugin__ops[-1]
+      receiver._ChainStoreBasePlugin__exec_store(incoming, peers="node")
+      response = receiver.sent_payloads[-1]["data"][store.CS_DATA]
+      confirm(response, sender="peer2")
     store.sleep = target_peer
     self.assertFalse(store._set_value("key", "value", **kwargs))  # Normal write still uses its configured quorum.
     self.assertTrue(store._set_value("key", "value", require_target_ack=True, **kwargs))
+
+  def test_old_full_ack_cannot_satisfy_an_identical_targeted_rewrite(self):
+    """Correlate a full acknowledgement with its transmission.
+
+    Deliver the old and current stamps from the same authorized target for identical values.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_old_full_ack_cannot_satisfy_an_identical_targeted_rewrite()  # doctest: +SKIP
+    """
+    store = self.make_store()
+    store._ChainStoreBasePlugin__cs_modes["order"] = "report"
+    options = dict(owner="node", peers=["peer2"], include_default_peers=False, timeout=.2, max_retries=0)
+    store._set_value("key", "value", **options)
+    stale = dict(key="key", owner="node", value="value", ver=store.storage["key"][store.CS_SENT_VER])
+    confirm = store._ChainStoreBasePlugin__exec_received_confirm
+    def deliver_old(seconds):
+      store._now += seconds
+      confirm(stale, sender="peer2")  # Full ACK from the designated peer for its previous copy.
+    store.sleep = deliver_old
+    self.assertFalse(store._set_value("key", "value", require_target_ack=True, **options))
+    def deliver_current(seconds):
+      deliver_old(seconds)
+      confirm(dict(stale, ver=store.storage["key"][store.CS_SENT_VER]), sender="peer2")
+    store.sleep = deliver_current
+    self.assertTrue(store._set_value("key", "value", require_target_ack=True, **options))
 
   def test_report_repair_can_distinguish_refusals_from_acknowledgements(self):
     """Track positive acknowledgements separately for an explicitly routed report.

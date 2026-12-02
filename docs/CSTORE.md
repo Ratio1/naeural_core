@@ -684,7 +684,9 @@ answer, or the writer gave up; `confirmed_peers` holds the settled targets.
 - A peer that joins becomes a target of the own records meant for every default peer
   (not of secret records); a peer the refresh dropped as `LOST STATUS` and that comes
   back is unsettled on the records written at most 300 s before it was dropped. An
-  orderly stop re-opens nothing.
+  orderly stop re-opens nothing. Reopening removes that peer's previous vote.
+  For an older record with a vote count and no positive voter list, the
+  writer reacquires the votes from its targets.
 - `on`: each record goes as one `SSTORE` to its due peers with its own stamp and
   `resend: true`; widening, re-confirm and give-up change `target_peers` and
   `confirmed_peers`. `report`: the same bookkeeping in memory only, without the window

@@ -565,6 +565,66 @@ class TestPeersThatJoinOrComeBack(unittest.TestCase):
     self.assertEqual(([peers for peers, _ in sweep(store, 300)], store.storage[key]["target_peers"]),
                      ([["peer1"]], ["peer1"]))
 
+  def test_reopened_peer_earns_one_quorum_vote(self):
+    """Count the returning peer once per record.
+
+    Reopen the settlement and deliver duplicate replies before a second peer acknowledges.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_reopened_peer_earns_one_quorum_vote()  # doctest: +SKIP
+    """
+    store = writer("on")
+    local_write(store, KEY, "v")
+    confirm(store, KEY, "peer1", value="v", owner="node")
+    store._ChainStoreBasePlugin__peer_back["peer1"] = NOW
+    sweep(store, 300)  # The returning peer has to reconfirm its current copy.
+    self.assertEqual(store.storage[KEY]["confirms"], 0)
+    confirm(store, KEY, "peer1", value="v", owner="node")
+    confirm(store, KEY, "peer1", value="v", owner="node")
+    self.assertEqual(store.storage[KEY]["confirms"], 1)
+    confirm(store, KEY, "peer2", value="v", owner="node")
+    self.assertEqual(store.storage[KEY]["confirms"], 2)
+
+  def test_reopening_mixed_legacy_settlements_requires_distinct_fresh_votes(self):
+    """Recover the positive voter list of a legacy record.
+
+    The older snapshot has a mixed count with no identities for its positive votes.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_reopening_mixed_legacy_settlements_requires_distinct_fresh_votes()  # doctest: +SKIP
+    """
+    store = writer("on")
+    local_write(store, KEY, "v")
+    saved = store.storage[KEY]
+    saved.pop("acknowledged_peers", None)  # Legacy snapshots stored only a count and a mixed settlement list.
+    saved.update(confirms=1, confirmed_peers=["peer1", "peer2"])
+    store._ChainStoreBasePlugin__peer_back["peer1"] = NOW
+    sweep(store, 300)
+    self.assertEqual(saved["confirms"], 0)
+    confirm(store, KEY, "peer1", value="v", owner="node")
+    confirm(store, KEY, "peer1", value="v", owner="node")
+    self.assertEqual(saved["confirms"], 1)
+    confirm(store, KEY, "peer2", value="v", owner="node")
+    self.assertEqual(saved["confirms"], 2)
+
   def test_a_peer_back_after_being_lost_is_unsettled_on_its_recent_records_only(self):
     """A peer dropped as LOST and back, once it proved again that it stamps its stores, has its settlement re-opened
     on the records written at most 300 s before it was dropped, not on older ones; a peer that stopped in order

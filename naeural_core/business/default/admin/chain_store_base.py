@@ -40,6 +40,7 @@ from sys import intern
 # one request asks.
 from random import random, sample
 from threading import Lock, RLock
+from uuid import uuid4  # Correlate targeted acknowledgements independently of the ordering switch.
 # Times each periodic save for the save back-off: its wall time on a clock no wall-clock step moves, and the CPU
 # time of the save thread.
 from time import monotonic, thread_time
@@ -892,9 +893,17 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
       if opened and mode == "on":
         # The stored lists change only in 'on', under the lock the saves copy them under.
         with self.__persistence_lock:
-          # A joined peer becomes a target (its confirmation then counts).
-          targets.extend(peer for peer in opened if peer not in targets)
-          # A returned peer is unsettled.
+          # Earlier saved records can contain a vote count without the identities that earned it.
+          if "acknowledged_peers" not in record:
+            record["acknowledged_peers"] = []
+            if record[self.CS_CONFIRMATIONS]:
+              # A legacy aggregate may already contain duplicate votes. Reacquire proof from all its targets.
+              settled.clear()
+          # Revoke the returning peers' old votes before allowing them to confirm a new copy.
+          record["acknowledged_peers"] = list(dict.fromkeys(peer for peer in record["acknowledged_peers"]
+                                                          if peer not in opened))
+          record[self.CS_CONFIRMATIONS] = len(record["acknowledged_peers"])
+          targets.extend(peer for peer in opened if peer not in targets)  # A genuinely new member can now vote.
           settled[:] = [peer for peer in settled if peer not in opened]
       # Each peer of a pair not settled: a target not settled, or a peer just opened.
       for peer in [peer for peer in targets if peer not in settled] + opened:
@@ -2984,8 +2993,8 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
       a refusal answer or the hand-off giving up), ``target_peers``, ``min_confirms``, and ``default_peers``:
       True when the write is meant for every default peer and is not a dAuth secret, so the hand-off adds a peer
       that joins later to its targets.
-      Explicitly targeted deployment node reports also track positive acknowledgements in
-      ``acknowledged_peers`` for delivery repair.
+      Explicit deployment reports and active handoff track positive votes in ``acknowledged_peers``.
+      A targeted repair also stores a fresh request ID for the reply.
 
     Notes
     -----
@@ -3001,9 +3010,11 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
     # The fields, built before the record is stored.
     return {
       self.CS_CONFIRMATIONS: 0, "confirmed_peers": [],
-      # Delivery repair skips only peers that positively acknowledged deployment node reports.
-      **({"acknowledged_peers": []} if not include_default_peers
-         and self.__namespace_for_key(key, ("DEEPLOY_NODE_OPERATIONS",)) else {}),
+      # Positive votes are separate from refusals and expired handoffs, which also settle a target.
+      **({"acknowledged_peers": []} if self.__cs_modes["handoff"] == "on" or (
+        not include_default_peers and self.__namespace_for_key(key, ("DEEPLOY_NODE_OPERATIONS",))) else {}),
+      # An identical targeted retransmission needs its own delivery proof even with unstamped stores.
+      **({self.CS_REQUEST_ID: uuid4().hex} if require_target_ack else {}),
       # The targets as the peers are now, and the confirmations needed from them.
       "target_peers": self.__get_target_peers(peers=peers, include_default_peers=include_default_peers),
       # A delivery repair waits only for its explicit recipient, regardless of normal write quorum.
@@ -3814,6 +3825,8 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
               # The write's stamp, for the receivers' order rule; absent with the order switch 'off' (a receiver of
               # the previous release reads only the fields above and ignores it).
               **({self.CS_VER: ver} if ver is not None else {}),
+              # The authenticated receiving peer echoes this identifier only after storing the value.
+              **({self.CS_REQUEST_ID: mine[self.CS_REQUEST_ID]} if require_target_ack else {}),
           }
           self.__ops.append(op)
           if not wait:
@@ -3842,6 +3855,7 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
               # A concurrent write can replace this key while we wait. Its
               # acknowledgments never establish replication of our value.
               if value is not None and (
+                (require_target_ack and self.__chain_storage.get(key) is not mine) or
                 self.__get_key_owner(key) != owner or
                 self.__get_key_value(key) != value
               ):
@@ -4358,6 +4372,7 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
         self.P(f" === REMOTE: {self.CS_CONFIRM} for {key} of {owner} back to sender {peers}")
       # The lean switch, read once at start.
       lean = self.__cs_modes["lean_confirm"]
+      request_id = data.get(self.CS_REQUEST_ID)  # Optional for older writers and for ordinary writes.
       data = {
         self.CS_DATA : {
           self.CS_OP : self.CS_CONFIRM,
@@ -4374,6 +4389,8 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
       if ver is not None and lean == "on":
         # A stamped store with the lean switch 'on': confirmed by key and stamp, without echoing the value.
         data = {self.CS_DATA: {self.CS_OP: self.CS_CONFIRM, self.CS_KEY: key, self.CS_VER: ver}}
+      if isinstance(request_id, str) and 0 < len(request_id) <= 32:
+        data[self.CS_DATA][self.CS_REQUEST_ID] = request_id  # Correlate targeted delivery in all confirmation modes.
       self.__send_data_to_chain_peers(data, peers=peers, include_default_peers=False)
     elif ver is not None and (self.__cs_modes["order"] == "on" or resend) and info["outcome"] not in (
         "refused_future", "refused_unencodable"):
@@ -4525,6 +4542,12 @@ class ChainStoreBasePlugin(NetworkProcessorPlugin):
         # value, as the previous release; a lean one, without a value, by its stamp.
         # The record confirmed.
         record = self.__chain_storage.get(target, {})
+        if self.CS_REQUEST_ID in record:
+          # Older stamped receivers can still establish freshness; a bare value echo has no transmission identity.
+          current = (data[self.CS_REQUEST_ID] == record[self.CS_REQUEST_ID]
+                     if self.CS_REQUEST_ID in data else by_stamp)
+          if not current:
+            return
         # Only a target that has not settled yet counts. The target list is read first, so a remote record, which has
         # no peer lists, is not given an empty settled list (before, setdefault added one).
         if sender not in record.get("target_peers", []) or sender in record["confirmed_peers"]:

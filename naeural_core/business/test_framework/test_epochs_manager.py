@@ -713,19 +713,46 @@ class TestEpochsManager(unittest.TestCase):
       self.manager.get_stats(force_refresh=True)
       self.assertEqual(rebuild.call_count, 2)
 
-  def test_failing_known_telemetry_preserves_good_generation(self):
-    self._build_manager(current_epoch=5)  # Statistics require a completed epoch range.
-    node = self.owner.node_addr
+  def test_stats_omit_failed_telemetry_while_healthy_rows_refresh(self):
+    """Publish usable metadata during one local reader fault.
+
+    Check cold and warm generations, recovery and rollback when the entire refresh fails.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_stats_omit_failed_telemetry_while_healthy_rows_refresh()  # doctest: +SKIP
+    """
+    self._build_manager(current_epoch=5)
+    node, peer = self.owner.node_addr, "0xPEER"
+    self.manager.register_data(peer, self._make_hb(self.manager.get_current_date()))
     self.manager.maybe_update_cached_data(force=True)
-    good = self.manager.get_stats(force_refresh=True)
-    self.assertIsNone(good['error'])
-    self.assertIn(node, good)
-    with patch.object(self.owner, 'get_network_node_tags', side_effect=ValueError('telemetry broken')):
+    tag = ["first"]
+    def read_tags(addr):
+      if addr == peer:
+        raise ValueError("telemetry reader unavailable")
+      return list(tag)
+    with patch.object(self.owner, 'get_network_node_tags', side_effect=read_tags):
+      for generation in ["first", "second"]:  # Verify both cold and warm cache replacements.
+        tag[:] = [generation]
+        self.manager.get_stats(force_refresh=True)
+        stats = self.manager.get_cached_stats()
+        self.assertIsNone(stats['error'])
+        self.assertNotIn(peer, stats)
+        self.assertEqual(stats[node]['tags'], tag)
+    self.manager.get_stats(force_refresh=True)
+    self.assertIn(peer, self.manager.get_cached_stats())  # A recovered node rejoins without restarting.
+    good = self.manager.get_cached_stats()
+    with patch.object(self.manager, 'get_oracle_state', side_effect=RuntimeError('whole refresh failed')):
       self.manager.get_stats(force_refresh=True)
     self.assertEqual(self.manager.get_cached_stats(), good)
-    with patch.object(self.owner, 'get_network_node_tags', return_value=['recovered']):
-      self.manager.get_stats(force_refresh=True)
-    self.assertEqual(self.manager.get_cached_stats()[node]['tags'], ['recovered'])
 
   def test_stalled_snapshot_logs_age_once_per_interval_and_recovers(self):
     node = self.owner.node_addr
@@ -779,6 +806,35 @@ class TestNetMonDuplicates(unittest.TestCase):
       ct.HB.CURRENT_TIME: ts.strftime(ct.HB.TIMESTAMP_FORMAT),
       ct.EE_ID: "EE_NODE",
     }
+
+  def test_aggregate_omits_one_reader_failure_and_bounds_diagnostics(self):
+    """Continue aggregate collection when one status reader fails.
+
+    Repeated collection preserves the healthy row and rate-limits the failure diagnostic.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_aggregate_omits_one_reader_failure_and_bounds_diagnostics()  # doctest: +SKIP
+    """
+    nodes = ["healthy", "unavailable"]
+    def read_status(addr):
+      if addr == "unavailable":
+        raise RuntimeError("local reader unavailable")
+      return {"address": addr}
+    with patch.object(self.netmon, "_NetworkMonitor__network_nodes_list", return_value=nodes), \
+         patch.object(self.netmon, "network_node_status", side_effect=read_status), patch.object(self.netmon, "P") as log:
+      for _ in range(3):
+        self.assertEqual(self.netmon.network_nodes_status(), {"healthy": {"address": "healthy"}})
+      self.assertEqual(log.call_count, 1)
+      self.assertIn("unavailable", log.call_args.args[0])
 
   def test_register_heartbeat_drops_recent_duplicate(self):
     ts = datetime(2026, 1, 1, 0, 0, 0)

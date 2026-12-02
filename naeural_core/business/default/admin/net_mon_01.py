@@ -444,7 +444,10 @@ class NetMon01Plugin(
         str_log = "***** Supervisor node sending status for network of {} nodes *****".format(len(current_network))
         known_nodes = self.netmon.network_known_nodes()
         for addr in known_nodes:
-          eeid = self.netmon.network_node_eeid(addr)
+          try:
+            eeid = self.netmon.network_node_eeid(addr) or addr
+          except Exception:
+            eeid = addr  # A failed alias lookup cannot interrupt this diagnostic or summary publication.
           str_eeid = "'{}'".format(eeid[:10])
           str_eeid = "{:<13}".format(str_eeid)
           node_info = known_nodes[addr]

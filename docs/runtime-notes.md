@@ -101,7 +101,12 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   `SYNC_SIGNATURES_CID`, refreshing only dirty epochs before saving.
 - The supervisor NetMon loop publishes completed statistics generations. Use
   `get_cached_stats(node_addrs=...)` to read a detached view during a rebuild.
-  Cold reads carry an error, and failed rebuilds retain the preceding generation.
+  A node-local status or metadata read failure omits the affected row. The next
+  successful read restores it. Offline alerts use independent last-seen evidence.
+  Earlier summary observations retain their original freshness deadline. An
+  omitted row contributes no resource totals or fresh placement information.
+  Cold reads carry an error until the first generation, and a failure of the
+  whole rebuild retains the preceding generation.
   `get_stats(force_refresh=True)` still requests a rebuild.
 - `EpochsManager.data` and `full_data` provide detached diagnostic snapshots.
   Use `get_node_list()` for addresses and `get_full_node_state(addr)` for one node.

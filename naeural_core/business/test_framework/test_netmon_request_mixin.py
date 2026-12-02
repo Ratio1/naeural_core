@@ -1,4 +1,6 @@
 import unittest
+from collections import defaultdict, deque
+from types import SimpleNamespace
 
 from naeural_core.business.mixins_admin.network_monitor_mixin import (
   NMonConst,
@@ -54,6 +56,48 @@ class _Requester(_NetworkMonitorMixin):
 
 
 class TestNetworkMonitorRequestMixin(unittest.TestCase):
+
+  def test_missing_status_and_optional_uptime_preserve_liveness_alerts(self):
+    """Keep active peers under observation while their metadata is unavailable.
+
+    Check an observed outage alongside an unknown liveness reading and then restore both peers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_missing_status_and_optional_uptime_preserve_liveness_alerts()  # doctest: +SKIP
+    """
+    requester = _Requester()
+    requester.cfg_supervisor_alert_time, requester.cfg_log_info, requester.address_as_index = 30, True, True
+    requester.deque, requester.defaultdict = deque, defaultdict
+    _NetworkMonitorMixin.__init__(requester)
+    ages = {"remote": 2, "second": 1}
+    def status(unavailable):
+      unavailable.extend(ages)  # Simulate accepted observations with two unavailable metadata readers.
+      return {}
+    def last_seen(addr, **kwargs):
+      return ages[addr.removeprefix("0xai_")]
+    def missing_uptime(**kwargs):
+      raise RuntimeError("no uptime metadata")
+    requester.netmon = SimpleNamespace(network_nodes_status=status, network_node_last_seen=last_seen,
+                                       _add_address_prefix=lambda addr: "0xai_" + addr,
+                                       network_node_eeid=lambda addr: addr, network_node_uptime=missing_uptime)
+    self.assertEqual(requester._add_to_history(), ({}, []))
+    self.assertEqual(requester.active_nodes, {"0xai_remote", "0xai_second"})
+    ages.update(remote=70, second=None)  # An offline peer and a peer whose liveness is now unknown.
+    alert, lost = requester._supervisor_check()
+    self.assertTrue(alert)
+    self.assertEqual(lost, {"0xai_remote": {"last_seen_sec": 70, "uptime_sec": None}})
+    self.assertTrue(requester.messages)  # Diagnostics complete despite the missing history row.
+    ages.update(remote=1, second=2)
+    self.assertEqual(requester._supervisor_check(), (False, {}))
 
   def test_exec_netmon_request_accepts_prefixed_target_addresses(self):
     requester = _Requester()

@@ -297,6 +297,7 @@ class NetworkMonitor(DecentrAIObject):
     self.node_name = node_name
     self.node_addr = node_addr
     self._environment_variables = environment_variables or {}
+    self.__next_status_error_log = 0  # Bound diagnostics across all failing status readers.
     self.__network_heartbeats = {}
     self.network_hashinfo = {}
     self.__network_summary_statuses = {}
@@ -1949,16 +1950,59 @@ class NetworkMonitor(DecentrAIObject):
           status[key] = _safe_float(status.get(key), default=numeric_defaults.get(key))
       return status
         
-    def network_nodes_status(self):
+    def _report_node_status_error(self, addr, exc):
+      """Report one failed status reader per minute.
+
+      The address and exception class identify the reader without logging heartbeat contents.
+
+      Parameters
+      ----------
+      addr : str
+        Node whose telemetry could not be read.
+      exc : Exception
+        Failure reported by the reader.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> monitor._report_node_status_error(addr, ValueError())  # doctest: +SKIP
       """
-      Return a dict with the status of all the nodes. Each key is the address without the prefix
+      now = monotonic()  # A wall-clock correction must not reset the logging interval.
+      if now >= self.__next_status_error_log:
+        self.__next_status_error_log = now + 60
+        self.P(f"Unavailable node status for {addr} ({type(exc).__name__})", color='y')
+
+    def network_nodes_status(self, unavailable=None):
+      """Collect complete status rows from the current node list.
+
+      A failed telemetry reader omits only its node from this pass.
+
+      Parameters
+      ----------
+      unavailable : list, optional
+        Receive the addresses omitted so a supervisor can evaluate liveness independently.
+
+      Returns
+      -------
+      dict
+        Complete usable rows keyed by node address without its prefix.
+
+      Examples
+      --------
+      >>> rows = monitor.network_nodes_status()  # doctest: +SKIP
       """
-      dct_results = {}
-      nodes = self.__network_nodes_list()
-      for addr in nodes:
-        dct_res = self.network_node_status(addr=addr)
-        dct_results[addr] = dct_res
-      return dct_results
+      rows = {}
+      for addr in self.__network_nodes_list():
+        try:
+          rows[addr] = self.network_node_status(addr=addr)  # Only a complete row can advertise capacity.
+        except Exception as exc:
+          if unavailable is not None:
+            unavailable.append(addr)  # The omitted address carries no resource or placement evidence.
+          self._report_node_status_error(addr, exc)  # Leave the node eligible for the next refresh.
+      return rows
 
     def network_known_nodes(self):
       """
@@ -3374,9 +3418,7 @@ class NetworkMonitor(DecentrAIObject):
         if summary_status is not None:
           return summary_status
 
-      node_initial_last_timestamp, node_final_last_timestamp = None, None
       try:
-        node_initial_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
         eeid = self.network_node_eeid(addr)
         avail_disk = self.__network_node_last_available_disk(addr=addr, norm=False)
         avail_disk_prc = round(self.__network_node_last_available_disk(addr=addr, norm=True),3)
@@ -3538,14 +3580,8 @@ class NetworkMonitor(DecentrAIObject):
           #end comms
           tags=self.get_network_node_tags(addr),
         )
-        node_final_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
-      except Exception as e:
-        try:
-          node_final_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
-        except Exception as e2:
-          pass
-        debug_ts_str = f"initial_ts: {node_initial_last_timestamp}, final_ts: {node_final_last_timestamp}"
-        self.P(f"Error in network_node_status for '{eeid}' <{addr}>[{debug_ts_str}]: {e}", color='r')
+      except Exception as exc:
+        self._report_node_status_error(addr, exc)  # Direct callers still receive the original reader exception.
         raise
       return dct_result    
     

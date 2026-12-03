@@ -319,19 +319,22 @@ class TestCloseStartsTheLastSavesFirst(unittest.TestCase):
     eng._comm_manager, eng._business_manager = steps.comm, steps.business
     # Serving and capture.
     eng._serving_manager, eng._capture_manager = steps.serving, steps.capture
-    # The node's state saver, replaced by the recorder.
-    with mock.patch.object(orchestrator_module, "SerializationManager", steps.saver):
-      # The node's close.
-      eng.close_main_loop()
-    # The names of the recorded steps, in order.
-    order = [call[0] for call in steps.mock_calls]
-    # The last saves are asked for before anything that can take time, and the saver is stopped at the very end.
-    self.assertEqual(order, [
-      'saver.instance.start_last_saves', 'graceful_stop', 'comm.close', 'business.close',
-      'serving.stop_all_servers', 'capture.close', 'saver.instance.stop',
-    ])
-    # The stop still waits up to 60 s for the saves being written.
-    steps.saver.instance.stop.assert_called_once_with(timeout=60)
+    # Exercise partial startup, an older SDK and the SDK with explicit retry shutdown.
+    for engine in (None, SimpleNamespace(), steps.r1fs):
+      with self.subTest(engine=type(engine).__name__):
+        steps.reset_mock()
+        eng._r1fs_engine = engine
+        # Replace the state saver so the test observes the whole ordered close.
+        with mock.patch.object(orchestrator_module, "SerializationManager", steps.saver):
+          eng.close_main_loop()
+        # Close R1FS after its callers, while keeping state-saver stop last.
+        expected = ['saver.instance.start_last_saves', 'graceful_stop', 'comm.close',
+                    'business.close', 'serving.stop_all_servers', 'capture.close']
+        if engine is steps.r1fs:
+          expected.append('r1fs.close')
+        self.assertEqual([call[0] for call in steps.mock_calls], expected + ['saver.instance.stop'])
+        # The stop still waits up to 60 seconds for pending saves.
+        steps.saver.instance.stop.assert_called_once_with(timeout=60)
 
 
 if __name__ == "__main__":

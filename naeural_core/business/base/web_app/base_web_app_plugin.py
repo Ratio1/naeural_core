@@ -2,7 +2,7 @@ import os
 import shutil
 import subprocess
 from naeural_core.utils.process_credentials import (
-  child_environment, credential_env_names, launch_with_tunnel_token, redact_command, redact_environment_value,
+  child_environment, configured_credential_env_names, launch_with_tunnel_token, redact_command, redact_environment_value,
 )
 import tempfile
 import psutil
@@ -418,11 +418,13 @@ class BaseWebAppPlugin(
 
     Notes
     -----
-    Prepared app values take precedence over inherited values of the same
-    name when looking up known credentials for redaction.
+    Confirmed app and node credentials both remain protected when they
+    share a name.
     """
-    # App-only values can be referenced by commands without a named secret option.
-    return redact_command(command, {**os.environ, **(self.prepared_env or {})})
+    # Keep both app and node values when a confirmed credential name was overridden.
+    prepared = self.prepared_env or {}
+    # App-only credentials can be referenced by commands without a named secret option.
+    return redact_command(command, os.environ, extra_values=(prepared[key] for key in configured_credential_env_names(prepared)))
 
   def __wait_for_command(self, process, timeout):
     process_finished = False
@@ -1563,12 +1565,12 @@ class BaseWebAppPlugin(
 
     # Keep both values if the app supplies a different credential under an inherited credential name.
     snapshot_credentials = [scope[key] for scope in (os.environ, self.prepared_env, self.base_env)
-                            for key in credential_env_names(scope)]
+                            for key in configured_credential_env_names(scope)]
     # Diagnostics can retain ordinary settings without persisting the real process environment.
     for filename, environment in ((".env", self.prepared_env), (".start_env_used", self.prepared_env),
                                   (".setup_env_used", self.base_env)):
-      # Skip credential assignments entirely so dotenv cannot replace live app credentials with a placeholder.
-      sensitive = credential_env_names(environment)
+      # Skip only confirmed credential names so dotenv can retain ordinary app settings.
+      sensitive = configured_credential_env_names(environment)
       with open(self.os_path.join(self.script_temp_dir, filename), "w") as stream:
         for key, value in environment.items():
           if key not in sensitive:

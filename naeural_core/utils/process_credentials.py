@@ -20,8 +20,15 @@ CREDENTIAL_ENV_NAMES = frozenset({
   "EE_MINIO_SECRET_KEY",
   "EE_MQTT",
   "EE_NGROK_AUTH_TOKEN",
+  # Node-side text generation and model downloads use these configured service credentials.
+  "EE_OPENAI",
+  "EE_OPENAI_API_KEY",
+  "EE_HF_TOKEN",
+  "HF_TOKEN",
   "EE_ORACLE_R1FS_SECRET",
   "EE_SWARM_KEY_CONTENT_BASE64",
+  # The host credential store reads the key. Its key ID and version are ordinary metadata.
+  "REDMESH_SECRET_STORE_KEY",
   "R1EN_SYNC_SECRET",
 })
 REDACTED = "[REDACTED]"
@@ -31,7 +38,7 @@ _SHORT_CREDENTIAL_LENGTH = 3
 # At most one diagnostic per essential path and outcome is needed in each node process.
 _PATH_NOTICES = set()
 # Option suffixes cover application-specific prefixes while leaving options such as --token-file visible.
-_SECRET_OPTION = r"(?:--(?:[a-z0-9]+[-_])*(?:token|password|pass|secret|(?:api|access|secret)[-_]key)|authtoken|add-authtoken)"
+_SECRET_OPTION = r"(?:--(?:[a-z0-9]+[-_])*(?:authtoken|token|password|pass|secret|(?:api|access|secret)[-_]key)|authtoken|add-authtoken)"
 _SECRET_FLAG = re.compile(_SECRET_OPTION, re.IGNORECASE)
 # A shell word can combine quoted and unquoted fragments. Also consume incomplete quoted values.
 _SHELL_WORD = r"""(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\.|[^\s;&|"'\\])+"""
@@ -48,8 +55,8 @@ _CREDENTIAL_ARGUMENT = re.compile(
 def credential_env_names(environment):
   """Identify credential names in an environment mapping.
 
-  Include established node names and find additional names by keyword.
-  The result contains only names and can be used to select or report them.
+  Include established node names and flag additional names for review.
+  A keyword match alone gives no information about the associated value.
 
   Parameters
   ----------
@@ -59,7 +66,7 @@ def credential_env_names(environment):
   Returns
   -------
   frozenset
-    Names whose values must be treated as credentials.
+    Names flagged for review, without values.
 
   Examples
   --------
@@ -74,6 +81,34 @@ def credential_env_names(environment):
   # Match case-insensitively while retaining each original name for environment lookups.
   return frozenset(name for name in environment
                    if name.upper() in CREDENTIAL_ENV_NAMES or any(word in name.upper() for word in _KEYWORDS))
+
+
+def configured_credential_env_names(environment):
+  """Select environment names with confirmed credential semantics.
+
+  Use the explicit list for subprocess filtering and diagnostic redaction.
+
+  Parameters
+  ----------
+  environment : collections.abc.Iterable of str
+    Environment names, or a mapping that yields those names.
+
+  Returns
+  -------
+  frozenset
+    Explicit credential names with their original spelling.
+
+  Examples
+  --------
+  >>> configured_credential_env_names({"EE_MQTT": "example", "GPG_KEY": "public"})
+  frozenset({'EE_MQTT'})
+
+  Notes
+  -----
+  Keyword-only matches are available through the discovery function.
+  """
+  # Preserve original spelling for value lookups and compare listed names case-insensitively.
+  return frozenset(name for name in environment if name.upper() in CREDENTIAL_ENV_NAMES)
 
 
 def _environment_contains_credential(value, secret):
@@ -188,7 +223,7 @@ def child_environment(environment, extra_values=()):
   independent system sources. Omit it if a safe default is unavailable.
   """
   # Identify all named credentials once so ordinary keys need only a literal value check.
-  names = credential_env_names(environment)
+  names = configured_credential_env_names(environment)
   # An empty credential is harmless and does not suppress unrelated empty settings.
   values = {environment[name] for name in names if environment[name]}
   # The explicitly scoped tunnel secret may occur under an otherwise ordinary name.
@@ -287,12 +322,17 @@ def redact_command(command, environment, extra_values=()):
   # Match longer complete values first to avoid disclosing the remainder of overlapping credentials.
   secrets = {value for value in extra_values if isinstance(value, str)}
   # Include credentials declared by name in the calling process or app environment.
-  secrets.update(environment[name] for name in credential_env_names(environment) if isinstance(environment[name], str))
+  secrets.update(environment[name] for name in configured_credential_env_names(environment) if isinstance(environment[name], str))
   # Ignore empty and non-string values which cannot appear verbatim in command text.
   literals = sorted((secret for secret in secrets if isinstance(secret, str) and secret), key=len, reverse=True)
-  # Replace literals and named arguments in one pass so inserted placeholders are never matched again.
-  matcher = re.compile(_CREDENTIAL_ARGUMENT.pattern + (r"|(?P<literal>" + "|".join(map(re.escape, literals)) + ")"
-                                                       if literals else ""), re.IGNORECASE)
+  # A short credential must be a complete component so ordinary command words remain visible.
+  patterns = [re.escape(secret) if len(secret) > _SHORT_CREDENTIAL_LENGTH
+              else r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])" for secret in literals]
+  # Use the same literal matching for assignments and for independent command arguments.
+  literal_matcher = re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
+  # Replace literals and structured arguments in one pass so placeholders are not processed again.
+  matcher = re.compile(_CREDENTIAL_ARGUMENT.pattern + (r"|(?P<literal>" + literal_matcher.pattern + ")"
+                                                       if literal_matcher else ""), re.IGNORECASE)
 
   def replace(match):
     """Retain the matched option or assignment name while masking its value.
@@ -329,8 +369,8 @@ def redact_command(command, environment, extra_values=()):
     if match["name"]:
       # Preserve ordinary assignments, while masking an exact credential appearing in their value.
       return match["name"] + "=" + (
-        REDACTED if credential_env_names((match["name"],)) else
-        next((REDACTED for secret in literals if secret in match["assigned"]), match["assigned"])
+        REDACTED if match["name"].upper() in CREDENTIAL_ENV_NAMES
+        or (literal_matcher and literal_matcher.search(match["assigned"])) else match["assigned"]
       )
     return REDACTED
 
@@ -347,7 +387,7 @@ def redact_command(command, environment, extra_values=()):
     elif separator and _SECRET_FLAG.fullmatch(flag):
       # Preserve the flag when its credential was passed with an equals sign.
       output.append(flag + "=" + REDACTED)
-    elif separator and flag.isidentifier() and credential_env_names((flag,)):
+    elif separator and flag.upper() in CREDENTIAL_ENV_NAMES:
       # A vector assignment's whole value belongs to its environment key.
       output.append(flag + "=" + REDACTED)
     else:

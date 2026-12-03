@@ -10,7 +10,9 @@ import unittest
 from collections import deque
 from types import SimpleNamespace
 from unittest import mock
-from naeural_core.utils.process_credentials import child_environment, credential_env_names, redact_command, redact_environment_value
+from naeural_core.utils.process_credentials import (
+  child_environment, configured_credential_env_names, credential_env_names, redact_command, redact_environment_value,
+)
 
 
 def _load_capture_manager_module():
@@ -471,7 +473,7 @@ class TestTunnelShutdownHardening(unittest.TestCase):
         for _ in range(2):
           # The app's scoped tokens and the tunnel credential cannot become connector environment variables.
           plugin._BaseWebAppPlugin__run_command(command, {
-            "PATH": str(app_dir), "APP_TOKEN": "app-secret", "ALIAS": token, "FLAG": "normal",
+            "PATH": str(app_dir), "HF_TOKEN": "app-secret", "ALIAS": token, "FLAG": "normal",
           })
     # Both pipes contained the full token, and their process arguments were identical and token-free.
     self.assertEqual(pipe_reads, [token.encode(), token.encode()])
@@ -528,15 +530,20 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     --------
     >>> TestTunnelShutdownHardening().test_command_redaction_displays_safe_arguments_and_discoverable_names()
     """
-    # MQTT has no keyword, while the installed app credential is discovered by name.
-    environment = {"PATH": "/bin", "EE_MQTT": "mnemonic-fixture", "APP_SECRET": "synthetic-key", "ALIAS": "synthetic-key"}
-    self.assertEqual(credential_env_names(environment), {"EE_MQTT", "APP_SECRET"})
-    self.assertEqual(child_environment(environment), {"PATH": "/bin"})
+    # Public identifiers are discoverable names without becoming protected values.
+    environment = {"PATH": "/bin", "ee_mqtt": "mnemonic-fixture", "MY_KEY": "1", "X_PASS": "true", "HF_TOKEN": "synthetic-key",
+                   "ALIAS": "synthetic-key", "PYTHONUNBUFFERED": "1"}
+    self.assertEqual(credential_env_names(environment), {"ee_mqtt", "MY_KEY", "X_PASS", "HF_TOKEN"})
+    self.assertEqual(configured_credential_env_names(environment), {"ee_mqtt", "HF_TOKEN"})
+    self.assertEqual(child_environment(environment), {"PATH": "/bin", "MY_KEY": "1", "X_PASS": "true", "PYTHONUNBUFFERED": "1"})
+    # Neither a public setting's name nor its repeated value is enough to confirm a credential.
+    self.assertEqual(redact_command("MY_KEY=1 echo 1 2 true", environment), "MY_KEY=1 echo 1 2 true")
+    self.assertEqual(redact_command(["MY_KEY=1", "echo", "true"], environment), ["MY_KEY=1", "echo", "true"])
     # The original namespace must remain available to node-side providers.
-    self.assertEqual(environment["APP_SECRET"], "synthetic-key")
+    self.assertEqual(environment["HF_TOKEN"], "synthetic-key")
     # A short credential can be embedded in a larger setting. Preserve empty settings and case variants.
-    composite = {"APP_TOKEN": "q+", "ENDPOINT": "origin/q+/path", "SCOPED_ALIAS": "origin/Z7/path",
-                 "NORMAL_PATH": "origin/qq/Q+/path", "EMPTY_TOKEN": "", "OPTIONAL_VALUE": ""}
+    composite = {"HF_TOKEN": "q+", "ENDPOINT": "origin/q+/path", "SCOPED_ALIAS": "origin/Z7/path",
+                 "NORMAL_PATH": "origin/qq/Q+/path", "EE_GITVER": "", "OPTIONAL_VALUE": ""}
     self.assertEqual(child_environment(composite, extra_values=("Z7",)),
                      {"NORMAL_PATH": "origin/qq/Q+/path", "OPTIONAL_VALUE": ""})
     self.assertEqual(
@@ -544,12 +551,22 @@ class TestTunnelShutdownHardening(unittest.TestCase):
       "tool --token [REDACTED] --database-password=[REDACTED] --node target [REDACTED]",
     )
     self.assertEqual(
-      redact_command(["tool", "--api-key", "whole argument", "ENV_SECRET=multiple words", "--port", "4000"], environment),
-      ["tool", "--api-key", "[REDACTED]", "ENV_SECRET=[REDACTED]", "--port", "4000"],
+      redact_command(["tool", "--api-key", "whole argument", "EE_OPENAI=multiple words", "--port", "4000"], environment),
+      ["tool", "--api-key", "[REDACTED]", "EE_OPENAI=[REDACTED]", "--port", "4000"],
     )
     # Embedded URL authentication disappears while its destination stays visible.
     self.assertEqual(redact_command("tool https://user:secret@example.test/path", {}),
                      "tool https://[REDACTED]@example.test/path")
+    # Preserve executable and origin port for each supported ngrok token form.
+    for form in ("--authtoken fixture", "--authtoken=fixture", "authtoken fixture", "add-authtoken fixture"):
+      with self.subTest(form=form):
+        self.assertEqual(redact_command("ngrok http 8080 " + form, {}),
+                         "ngrok http 8080 " + form.replace("fixture", "[REDACTED]"))
+        args = ["ngrok", "http", "8080", *form.split()]
+        self.assertEqual(redact_command(args, {}), [arg.replace("fixture", "[REDACTED]") for arg in args])
+    # Retain short overlaps inside ordinary command words while masking complete components.
+    self.assertEqual(redact_command("echo 8088 0 PATH=origin/0/next", {"EE_GITVER": "0"}),
+                     "echo 8088 [REDACTED] PATH=[REDACTED]")
 
   def test_short_credentials_preserve_unrelated_words_in_child_settings(self):
     """Distinguish copied short credentials from ordinary letters in child settings.
@@ -573,11 +590,11 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     ordinary = {"PATH": "/opt/box/bin:/custom/bin", "HOME": "/opt/ordinary", "SERVICE_MODE": "cooperate",
                 "OPTIONAL": "", "CASE_VARIANT": "origin/Q+/ZED/OK", "REGION": "éoké"}
     # Short node and scoped values appear as standalone copies and within structured settings.
-    inherited = dict(ordinary, EE_MQTT="o", APP_TOKEN="zed", ANOTHER_SECRET="ok", EMPTY_TOKEN="",
+    inherited = dict(ordinary, EE_MQTT="o", EE_HF_TOKEN="zed", EE_GITVER="ok", HF_TOKEN="",
                      COPY="o", ENDPOINT="origin/o/config", ASSIGNMENT="color=ok", MULTIPLE="amazed:zed",
                      SCOPED_COMPONENT="origin/q+/a", UNDERSCORE="prefix_ok_rest", SCOPED_COPY="q+")
     # Long credentials stay protected inside words even when they collide with a short credential too.
-    inherited.update(ANOTHER_PASS="abcd", MIXED="foodabcde", WORD_OVERLAP="amazed")
+    inherited.update(EE_OPENAI_API_KEY="abcd", MIXED="foodabcde", WORD_OVERLAP="amazed")
     self.assertEqual(child_environment(inherited, extra_values=("q+",)), dict(ordinary, WORD_OVERLAP="amazed"))
     # Other path-shaped settings must exclude exact copies and complete credential components.
     self.assertEqual(child_environment({"CUSTOM_PATH": "/opt/o/bin", "PROFILE": "o", "EE_GITVER": "o"}), {})
@@ -607,7 +624,7 @@ class TestTunnelShutdownHardening(unittest.TestCase):
       account_home.mkdir()
       account = SimpleNamespace(pw_dir=str(account_home))
       # Both inherited paths contain a short component and an unrelated, longer private value.
-      supplied = {"EE_MQTT": "bin", "APP_TOKEN": "fixture-long-credential",
+      supplied = {"EE_MQTT": "bin", "HF_TOKEN": "fixture-long-credential",
                   "PATH": "/fixture-long-credential/tools:/usr/bin:/bin", "HOME": "/fixture-long-credential/bin",
                   "ORIGINAL_PATH": "/usr/bin:/bin", "DIRECT_ALIAS": "bin"}
       module = "naeural_core.utils.process_credentials"
@@ -637,11 +654,11 @@ class TestTunnelShutdownHardening(unittest.TestCase):
         self.assertEqual(child_environment({"EE_MQTT": "bin", "HOME": "/private/bin"}), {})
       # A credential matching the independently sourced home in full or as a long substring stays private.
       with mock.patch("pwd.getpwuid", return_value=account):
-        self.assertEqual(child_environment(dict(supplied, HOME="/private/bin", PRIV_KEY=folder)),
+        self.assertEqual(child_environment(dict(supplied, HOME="/private/bin", EE_OPENAI=folder)),
                          {"PATH": clean["PATH"]})
       # A long credential alone never provisions a replacement. A long credential in a trusted default also excludes it.
       self.assertEqual(child_environment({"PATH": "/tools/fixture-value", "EE_MQTT": "fixture-value"}), {})
-      self.assertEqual(child_environment({"PATH": "/usr/bin", "EE_MQTT": "bin", "APP_KEY": "/bin"}), {})
+      self.assertEqual(child_environment({"PATH": "/usr/bin", "EE_MQTT": "bin", "HF_TOKEN": "/bin"}), {})
 
   def test_application_snapshots_use_only_safe_settings(self):
     """Keep an explicitly configured app credential in memory and off disk.
@@ -667,17 +684,24 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     plugin.P = mock.Mock()
     plugin.os_path = os.path
     plugin.os_environ = {"PATH": "/opt/ordinary/bin", "HOME": "/opt/home", "SERVICE_MODE": "cooperate",
-                         "REDMESH_SECRET_STORE_KEY": node_secret, "EE_MQTT": "broker-fixture", "NODE_TOKEN": "o"}
+                         "REDMESH_SECRET_STORE_KEY": node_secret, "EE_MQTT": "broker-fixture", "HF_TOKEN": "o",
+                         "REDMESH_SECRET_STORE_KEY_ID": "public-id", "PYTHONUNBUFFERED": "1", "GPG_KEY": "1"}
+    # Keep the container Python's loader path in the otherwise synthetic environment.
+    if "LD_LIBRARY_PATH" in os.environ:
+      plugin.os_environ["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
     plugin.str_unique_identification = "fixture"
     plugin.plugins_shmem = {"USED_PORTS": {"fixture": 8080}}
     # App configuration can use its own short credential under a name also used by the parent.
-    plugin.cfg_env_vars = {"NODE_TOKEN": "app", "SCOPED_ROUTE": "fixture/app/path", "NODE_COPY": "o",
+    plugin.cfg_env_vars = {"HF_TOKEN": "app", "SCOPED_ROUTE": "fixture/app/path", "NODE_COPY": "o",
                            "ORDINARY_ROUTE": "fixture/happy/option", "URL": "https://user:fixture@host/path"}
     plugin.get_additional_env_vars = lambda: {}
     plugin.plugin_id = "fixture"
     with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as destination:
       # A deployed app can still supply its own credential through its dotenv asset.
-      pathlib.Path(source, ".env").write_text(f"APP_TOKEN={app_secret}\nFLAG=visible\n", encoding="utf-8")
+      pathlib.Path(source, ".env").write_text(
+        f"EE_HF_TOKEN={app_secret}\nPUBLIC_API_KEY=public-scope\nEE_HF_PROFILE_TORCH_TOKENIZER_NAME=fixture-tokenizer\n",
+        encoding="utf-8",
+      )
       plugin.script_temp_dir = destination
       plugin.get_output_folder = lambda: destination
       app_environment = plugin._BaseWebAppPlugin__prepare_env(source)
@@ -685,23 +709,38 @@ class TestTunnelShutdownHardening(unittest.TestCase):
       with mock.patch.dict(os.environ, plugin.os_environ, clear=True):
         plugin.initialize_assets(source, destination, {})
       # The app receives its own token, while setup retains ordinary environment settings.
-      self.assertEqual(app_environment["APP_TOKEN"], app_secret)
+      self.assertEqual(app_environment["EE_HF_TOKEN"], app_secret)
       self.assertEqual(plugin.base_env["PATH"], plugin.os_environ["PATH"])
-      self.assertEqual(app_environment["NODE_TOKEN"], "app")
+      self.assertEqual(app_environment["HF_TOKEN"], "app")
       self.assertNotIn("REDMESH_SECRET_STORE_KEY", app_environment)
       self.assertNotIn("EE_MQTT", app_environment)
       self.assertEqual(plugin.os_environ["REDMESH_SECRET_STORE_KEY"], node_secret)
+      # Start a real child through the app launcher with its authorized app token only.
+      child_check = (
+        "import os; "
+        "assert 'EE_HF_TOKEN' in os.environ and 'REDMESH_SECRET_STORE_KEY' not in os.environ; "
+        "assert 'EE_MQTT' not in os.environ and os.environ['PYTHONUNBUFFERED'] == '1'; "
+        "assert os.environ['REDMESH_SECRET_STORE_KEY_ID'] == 'public-id'"
+      )
+      process, _, _ = plugin._BaseWebAppPlugin__run_command(
+        [sys.executable, "-c", child_check], app_environment, read_stdout=False, read_stderr=False,
+      )
+      self.assertEqual(process.wait(timeout=5), 0)
       for name in (".env", ".start_env_used", ".setup_env_used"):
         # Each file retains safe settings and neither parent nor scoped credentials.
         snapshot = pathlib.Path(destination, name).read_text(encoding="utf-8")
         self.assertIn("PATH=/opt/ordinary/bin\n", snapshot)
         self.assertIn("HOME=/opt/home\n", snapshot)
         self.assertIn("SERVICE_MODE=cooperate\n", snapshot)
+        self.assertIn("REDMESH_SECRET_STORE_KEY_ID=public-id\n", snapshot)
+        self.assertIn("PYTHONUNBUFFERED=1\n", snapshot)
         self.assertNotIn(node_secret, snapshot)
         self.assertNotIn(app_secret, snapshot)
         if name != ".setup_env_used":
           # Ordinary selected values remain legible on disk. Scoped and shadowed node credentials stay private.
           self.assertIn("ORDINARY_ROUTE=fixture/happy/option\n", snapshot)
+          self.assertIn("PUBLIC_API_KEY=public-scope\n", snapshot)
+          self.assertIn("EE_HF_PROFILE_TORCH_TOKENIZER_NAME=fixture-tokenizer\n", snapshot)
           self.assertNotIn("SCOPED_ROUTE=fixture/app/path\n", snapshot)
           self.assertNotIn("NODE_COPY=o\n", snapshot)
           self.assertNotIn("user:fixture@", snapshot)

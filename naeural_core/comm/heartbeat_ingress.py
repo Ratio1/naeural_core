@@ -9,6 +9,8 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 
 
+EXACT_MEMORY_AT = "CAR_INT64_AT"  # Sender-clock observation from an Edge runner with integer Docker limits.
+
 AUTH_MODES = ("off", "shadow", "enforce")
 TERMINAL_OUTCOMES = (
   "invalid_json",
@@ -272,7 +274,12 @@ class HeartbeatIngressProcessor:
         return self._finish_message("identity_rejected")
 
       try:
-        self._register_heartbeat(commit_address, decoded_message)
+        observed = decoded_message.get(EXACT_MEMORY_AT)
+        if type(observed) is int and self._auth_mode != "off" and signature_valid and not has_mismatch:
+          # Reuse the envelope verification; the monitor never trusts this field from an unverified frame.
+          self._register_heartbeat(commit_address, decoded_message, exact_memory_at=observed)
+        else:
+          self._register_heartbeat(commit_address, decoded_message)
       except Exception:
         return self._finish_message("processing_failed")
 

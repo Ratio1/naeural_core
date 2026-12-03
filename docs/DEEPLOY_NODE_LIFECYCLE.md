@@ -222,3 +222,17 @@ unversioned pipeline writes for the job across a worker restart. The journal
 orders new starts against same-job retirements even after the config file is
 removed. Historical per-node overlays are checked for local mounts. Instance
 commands still address the active tracked attempt.
+
+## Exact container memory limits
+
+An Edge runner that registers its integer Docker memory serializer includes
+`CAR_INT64_AT` in the existing signed heartbeat. The value is whole Unix seconds
+on the sender clock. It adds 26 bytes to compact JSON at ten-digit timestamps and
+uses the existing envelope signature. Both heartbeat formats carry the field.
+
+NetMon accepts the observation for the verified sending worker for 60 seconds.
+Unverified frames, missing observations, future timestamps and saved snapshots
+cannot establish support. A coordinator uses this check only when the older
+Docker serializer cannot represent an exact terabyte limit. It checks both the
+desired and restore target before retiring the current workload. An admitted
+start or restore keeps its signed value across heartbeat loss.

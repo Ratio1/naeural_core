@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from naeural_core import constants as ct
 from naeural_core.comm.heartbeat_ingress import (
+  EXACT_MEMORY_AT,
   HeartbeatIngressProcessor,
   HeartbeatIngressWorker,
 )
@@ -196,14 +197,14 @@ class _FullPathHarness:
     formatter = self.formatters.get_required_formatter_from_payload(message)
     return formatter.decode_output(message)
 
-  def _register(self, address, message):
+  def _register(self, address, message, **observations):
     timestamp = message[ct.PAYLOAD_DATA.EE_TIMESTAMP]
     self.commit_order.append(timestamp)
     self.commit_addresses.append(address)
     self.commit_latencies.append(
       time.perf_counter() - self.admitted_at[timestamp]
     )
-    self.netmon_harness.netmon.register_heartbeat(address, message)
+    self.netmon_harness.netmon.register_heartbeat(address, message, **observations)
 
   def _normalize_address(self, address):
     if not isinstance(address, str):
@@ -256,6 +257,32 @@ class _FullPathHarness:
 
 
 class TestHeartbeatIngressFullPath(unittest.TestCase):
+
+  def test_exact_memory_advertisement_tracks_the_authenticated_latest_frame(self):
+    harness = _FullPathHarness(7, sender_count=1, auth_workers=1)
+    self.addCleanup(harness.close)
+    netmon = harness.netmon_harness.netmon
+    observed = int(time.time())  # The worker stamps the observation inside its existing signed frame.
+    for idx, (age, mode, nested, expected) in enumerate((
+      (0, "enforce", False, True), (None, "enforce", False, False), (0, "shadow", True, True),
+      (61, "enforce", False, False), (-10, "enforce", False, False), (0, "off", False, False),
+      (0, "enforce", True, True),
+    )):
+      with self.subTest(age=age, mode=mode, nested=nested):
+        raw, timestamp, sender = harness.build_message(idx)
+        message = json.loads(raw)
+        if age is not None:
+          message[EXACT_MEMORY_AT] = observed - age
+        if nested:  # Aixp1 moves business fields under DATA before the envelope is signed.
+          message["DATA"] = {"ENCODED_DATA": message.pop("ENCODED_DATA"), EXACT_MEMORY_AT: message.pop(EXACT_MEMORY_AT)}
+          message.update(EE_FORMATTER="aixp1", EE_PAYLOAD_PATH=["node", None, None, None])
+        harness.block_engines[0].sign(message, add_data=True, use_digest=True)
+        harness.processor._auth_mode = mode
+        harness.admitted_at[timestamp] = time.perf_counter()
+        self.assertEqual(harness.processor.process(json.dumps(message)), "committed")
+        self.assertEqual(netmon.network_node_supports_exact_container_memory(sender), expected)
+    netmon._set_network_heartbeats(netmon._snapshot_network_heartbeats_for_save())  # Reload stored observations.
+    self.assertFalse(netmon.network_node_supports_exact_container_memory(sender))
 
   def test_signed_aixp1_compressed_identity_checked_before_netmon_epoch(self):
     harness = _FullPathHarness(3, sender_count=1, auth_workers=1)

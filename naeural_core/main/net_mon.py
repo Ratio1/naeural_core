@@ -18,6 +18,7 @@ from naeural_core import constants as ct
 from naeural_core.bc import DefaultBlockEngine, BCct
 
 from .epochs_manager import EpochsManager
+from naeural_core.comm.heartbeat_ingress import EXACT_MEMORY_AT
 
 UNUSEFULL_HB_KEYS = [
   ct.HB.DEVICE_LOG,
@@ -484,6 +485,7 @@ class NetworkMonitor(DecentrAIObject):
             heartbeats = heartbeats[-1:]
           # also compacts files saved before HISTORY_HB_KEYS existed
           heartbeats[:-1] = [self.__compact_history_heartbeat(hb) for hb in heartbeats[:-1]]
+          heartbeats[-1].pop(EXACT_MEMORY_AT, None)  # A saved snapshot cannot establish a parser after restart.
           for key_to_delete in UNUSEFULL_HB_KEYS:
             heartbeats[-1].pop(key_to_delete, None)
 
@@ -727,6 +729,7 @@ class NetworkMonitor(DecentrAIObject):
     update_received_time=True,
     local_timezone=None,
     local_owner_only=False,
+    exact_memory_at=None,
   ):
     """
     Register a heartbeat in the local network monitor cache.
@@ -774,6 +777,14 @@ class NetworkMonitor(DecentrAIObject):
     if local_timezone is not None and not local_owner_only:
       data.setdefault(ct.PAYLOAD_DATA.EE_TIMESTAMP, data.get(ct.HB.CURRENT_TIME))
       data.setdefault(ct.PAYLOAD_DATA.EE_TIMEZONE, local_timezone)
+
+    # Only live ingress can attach an authenticated remote observation. A replay or a summary cannot restore one.
+    if local_owner_only and callable(getattr(ct, "DEPLOYMENT_MEMORY_LIMITS", None)):
+      exact_memory_at = data.get(EXACT_MEMORY_AT)  # The local heartbeat was built by this process.
+    if type(exact_memory_at) is int:
+      data[EXACT_MEMORY_AT] = exact_memory_at
+    else:
+      data.pop(EXACT_MEMORY_AT, None)  # Remove legacy, unverified and persisted values after decoding.
 
     __eeid = data.get(ct.EE_ID, MISSING_ID)
     __addr_no_prefix = self.__remove_address_prefix(addr) 
@@ -1494,8 +1505,30 @@ class NetworkMonitor(DecentrAIObject):
       return self.__registered_hb_pipelines, self.__registered_direct_pipelines
 
 
-    def register_heartbeat(self, addr, data):
-      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True)
+    def network_node_supports_exact_container_memory(self, addr):
+      """Check a recent authenticated observation of the worker's integer Docker memory parser.
+
+      Parameters
+      ----------
+      addr : str
+        Direct worker address.
+
+      Returns
+      -------
+      bool
+        Whether its latest heartbeat confirms the exact parser within one minute.
+
+      Examples
+      --------
+      >>> monitor.network_node_supports_exact_container_memory("worker")  # doctest: +SKIP
+      False
+      """
+      heartbeat = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True)  # Direct history only.
+      observed = heartbeat.get(EXACT_MEMORY_AT)
+      return type(observed) is int and 0 <= time() - observed <= 60  # Reject both delayed and future frames.
+
+    def register_heartbeat(self, addr, data, exact_memory_at=None):
+      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True, exact_memory_at=exact_memory_at)
       if epoch_data is not None:
         # Epochs must observe the same decoded heartbeat view that netmon stores;
         # the compressed MQTT envelope may not carry every canonical HB field.
@@ -2782,7 +2815,7 @@ class NetworkMonitor(DecentrAIObject):
           for addr in current_heartbeats:
             for data in current_heartbeats[addr]:
               # TODO: replace register_heartbeat with something simpler
-              self.__register_heartbeat(addr, data, update_received_time=False)
+              self.__register_heartbeat(addr, data, update_received_time=False, exact_memory_at=data.get(EXACT_MEMORY_AT))  # Already authenticated live frames.
           # unlock the NETMON_MUTEX
           # end for
           result = True

@@ -9,7 +9,7 @@ import unittest
 from collections import defaultdict, deque
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from naeural_core import constants as ct
 from naeural_core.main.app_monitor import ApplicationMonitor
@@ -92,6 +92,16 @@ class StatusGpuSnapshotTests(unittest.TestCase):
     self.monitor._ApplicationMonitor__logged_hb_with_active_plugins_status = True
     self.monitor._ApplicationMonitor__last_temperature_info = None
     self.monitor._ApplicationMonitor__first_payload_prepared = True
+
+  def test_only_the_installed_exact_memory_parser_advertises_in_both_heartbeat_formats(self):
+    from naeural_core.comm.heartbeat_ingress import EXACT_MEMORY_AT
+    self.log.compress_text = lambda value: value  # Only the outer status fields matter to this check.
+    for compressed in (True, False):
+      self.owner.cfg_compress_heartbeat = compressed
+      for parser in (None, int):
+        with patch.object(ct, "DEPLOYMENT_MEMORY_LIMITS", parser, create=True):
+          status = self.monitor.get_status(full=False)
+          self.assertEqual(type(status.get(EXACT_MEMORY_AT)) is int, callable(parser))
 
   def test_status_collects_once_and_preserves_snapshot_schema_and_units(self):
     """One observation supplies payload, configured GPU and performance history."""

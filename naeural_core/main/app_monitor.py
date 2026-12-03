@@ -15,6 +15,7 @@ from naeural_core import constants as ct
 
 from naeural_core.main.geoloc import GeoLocator
 from naeural_core.business.deployment_lifecycle import SERVICE_KEY
+from naeural_core.comm.heartbeat_ingress import EXACT_MEMORY_AT
 
 MAX_LOG_SIZE = 10_000
 
@@ -892,6 +893,10 @@ class ApplicationMonitor(DecentrAIObject):
     else:
       dct_status[ct.HB.HEARTBEAT_VERSION] = ct.HB.V1
       
+    if callable(getattr(ct, "DEPLOYMENT_MEMORY_LIMITS", None)):
+      # Keep the optional observation in the signed outer envelope for both compressed and full heartbeats.
+      dct_status[EXACT_MEMORY_AT] = int(time())
+
     if not self.first_payload_prepared:
       self.__first_payload_prepared = True
       self.P("First hb for {}".format(address), boxed=True)

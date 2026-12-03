@@ -338,6 +338,7 @@ class NetworkMonitor(DecentrAIObject):
     self._environment_variables = environment_variables or {}
     self.__next_status_error_log = 0  # Bound diagnostics across all failing status readers.
     self.__network_heartbeats = {}
+    self.__capacity_requests = {}  # Receiver-local, expiring requests for authentication in diagnostic-only mode.
     self.network_hashinfo = {}
     self.__network_summary_statuses = {}
     # Cache immutable key derivations only while these nodes keep appearing in accepted reports.
@@ -1577,6 +1578,51 @@ class NetworkMonitor(DecentrAIObject):
       heartbeat = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True)  # Direct history only.
       observed = heartbeat.get(EXACT_MEMORY_AT)
       return type(observed) is int and 0 <= time() - observed <= 60  # Reject both delayed and future frames.
+
+    def request_capacity_observation(self, addr):
+      """Request signed observations for one worker during a local control operation.
+
+      Parameters
+      ----------
+      addr : str
+        Direct worker identity in the deployment plan.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> monitor.request_capacity_observation("worker")  # doctest: +SKIP
+      """
+      now = monotonic()
+      key = self.__remove_address_prefix(addr)
+      if self.__capacity_requests.get(key, 0) > now + 30:
+        return  # Repeated coordinator polls renew the interest at most twice a minute.
+      with self.log.managed_lock_resource(NETMON_MUTEX):
+        self.__capacity_requests = {k: end for k, end in self.__capacity_requests.items() if end > now}
+        self.__capacity_requests[key] = now + 60
+
+    def capacity_observation_requested(self, addr):
+      """Check whether this sender currently needs signature verification for capacity.
+
+      Parameters
+      ----------
+      addr : str
+        Sender named by the heartbeat envelope.
+
+      Returns
+      -------
+      bool
+        Whether a local operation still needs signed evidence from this worker.
+
+      Examples
+      --------
+      >>> monitor.capacity_observation_requested(None)  # doctest: +SKIP
+      False
+      """
+      return (isinstance(addr, str) and self.__capacity_requests.get(self.__remove_address_prefix(addr), 0)
+              > monotonic())
 
     def register_heartbeat(self, addr, data, exact_memory_at=None, capacity_received_at=None):
       epoch_data = self.__register_heartbeat(addr, data, update_received_time=True, exact_memory_at=exact_memory_at,

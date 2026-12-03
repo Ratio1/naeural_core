@@ -171,6 +171,7 @@ class _FullPathHarness:
       decode_message=self._decode,
       register_heartbeat=self._register,
       register_verified_heartbeat=self._register,
+      capacity_requested=self.netmon_harness.netmon.capacity_observation_requested,
       decompress_text=self.log.decompress_text,
       normalize_address=self._normalize_address,
       auth_mode="enforce",
@@ -284,6 +285,13 @@ class TestHeartbeatIngressFullPath(unittest.TestCase):
     netmon._set_network_heartbeats(netmon._snapshot_network_heartbeats_for_save())
     self.assertNotIn(CAPACITY_OBSERVATION, deliver(2, 200.))  # The persisted high-water mark still applies.
     self.assertEqual(deliver(8, 205.)[CAPACITY_OBSERVATION][1], 205.)
+    addr = harness.block_engines[0].address
+    netmon.request_capacity_observation(addr)
+    self.assertEqual(deliver(9, 211., mode="off")[CAPACITY_OBSERVATION][1], 211.)
+    with patch.object(harness.processor, "_verify_message", side_effect=ValueError("invalid signature")):
+      self.assertNotIn(CAPACITY_OBSERVATION, deliver(10, 220., mode="off"))
+    with patch("naeural_core.main.net_mon.monotonic", return_value=time.monotonic() + 61):
+      self.assertNotIn(CAPACITY_OBSERVATION, deliver(11, 281., mode="off"))
 
   def test_exact_memory_advertisement_tracks_the_authenticated_latest_frame(self):
     harness = _FullPathHarness(7, sender_count=1, auth_workers=1)

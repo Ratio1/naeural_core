@@ -73,6 +73,7 @@ class HeartbeatIngressProcessor:
       auth_mode="shadow",
       max_seen_hashes=10000,
       register_verified_heartbeat=None,
+      capacity_requested=None,
   ):
     auth_mode = str(auth_mode).strip().lower()
     if auth_mode not in AUTH_MODES:
@@ -89,6 +90,7 @@ class HeartbeatIngressProcessor:
     self._decode_message = decode_message
     self._register_heartbeat = register_heartbeat
     self._register_verified_heartbeat = register_verified_heartbeat
+    self._capacity_requested = capacity_requested
     self._decompress_text = decompress_text
     self._normalize_address = normalize_address
     self._auth_mode = auth_mode
@@ -188,8 +190,8 @@ class HeartbeatIngressProcessor:
         return AuthenticatedHeartbeat(terminal_outcome="invalid_json")
 
       verified_sender = message.get("EE_SENDER")
-      signature_valid = self._auth_mode == "off"
-      if self._auth_mode != "off":
+      signature_valid = False
+      if self._auth_mode != "off" or (self._capacity_requested and self._capacity_requested(verified_sender)):
         try:
           verification = self._verify_message(message)
           signature_valid = bool(getattr(verification, "valid", False))
@@ -284,11 +286,11 @@ class HeartbeatIngressProcessor:
 
       try:
         observed = decoded_message.get(EXACT_MEMORY_AT)
-        verified = self._auth_mode != "off" and signature_valid and not has_mismatch
+        verified = signature_valid and not has_mismatch
         if verified and authenticated.received_at is not None and self._register_verified_heartbeat is not None:
-          self._register_verified_heartbeat(commit_address, decoded_message, exact_memory_at=observed,
+          self._register_verified_heartbeat(commit_address, decoded_message, exact_memory_at=observed if self._auth_mode != "off" else None,
                                             capacity_received_at=authenticated.received_at)
-        elif type(observed) is int and verified:
+        elif type(observed) is int and verified and self._auth_mode != "off":
           # Reuse the envelope verification; the monitor never trusts this field from an unverified frame.
           self._register_heartbeat(commit_address, decoded_message, exact_memory_at=observed)
         else:

@@ -839,6 +839,7 @@ class BaseCommThread(
         decode_message=self._decode_heartbeat_message,
         register_heartbeat=self._network_monitor.register_heartbeat,
         register_verified_heartbeat=self._network_monitor.register_heartbeat,
+        capacity_requested=getattr(self._network_monitor, "capacity_observation_requested", None),
         decompress_text=self.log.decompress_text,
         normalize_address=self._normalize_heartbeat_address,
         auth_mode=self.cfg_heartbeat_auth_mode,

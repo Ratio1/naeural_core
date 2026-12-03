@@ -326,7 +326,7 @@ class DeploymentLifecycle:
     self._refused = {}
     # The log method start() receives; publish() reports a refused snapshot through it.
     self._report = None
-    self._volume_capacity_samples = {}  # One short-lived boolean per sampled layout, outside the signed journal.
+    self._volume_capacity_samples = {}  # Latest short-lived storage measurement per retired attempt, outside the signed journal.
     self._last_repair_inspection_by_job = {}  # A slow inspection only throttles another probe of the same job.
     # Keep the latest signed report and its outstanding recipients for active readiness and source updates.
     self._source_delivery = {}
@@ -1069,7 +1069,7 @@ class DeploymentLifecycle:
     Returns
     -------
     None
-      Queues at most one observation per immutable layout for the next heartbeat.
+      Retains the latest signed observation of this retired attempt for fresh heartbeats.
 
     Examples
     --------
@@ -1081,31 +1081,33 @@ class DeploymentLifecycle:
     if not isinstance(oid, str) or operation.get("node_addr") != self.node_addr or operation.get("attempt") != "retire":
       return
     key = oid + "|retire"
+    rows = operation.get("volume_rows")
+    if not isinstance(rows, list) or not rows or len(json.dumps(rows)) > 65536:
+      return  # Bound filesystem inspection and the payload accepted by this optional probe.
     with self.lock:
       prior = self.records.get(key)
       if (not prior or not prior.get("active") or prior["status"] != "stopped" or prior["app_id"] != name
           or prior["coordinator"] != sender or prior["revision"] != operation.get("revision")
           or prior.get("job_id") != operation.get("job_id")):
-        return  # A signed command alone is not evidence that this worker retired the intended job.
-    rows = operation.get("volume_rows")
-    if not isinstance(rows, list) or not rows or len(json.dumps(rows)) > 65536:
-      return  # Bound filesystem inspection and the payload accepted by this optional probe.
+        return  # Only the coordinator of this worker's active, stopped attempt may replace its measurement.
+      if key not in self._volume_capacity_samples and len(self._volume_capacity_samples) >= 64:
+        self._volume_capacity_samples.pop(next(iter(self._volume_capacity_samples)))  # Bound worker memory.
+      observed = time.time()  # Bind freshness to the start of this measurement, independent of heartbeat timing.
+      pending = (observed, None)  # Withdraw the previous fit until this remeasurement succeeds.
+      self._volume_capacity_samples[key] = pending
     try:
-      observed = time.time()  # Bind freshness to disk inspection, even if a command arrives during a heartbeat.
       digest, fits = measure(data_folder(), name, self.node_addr, oid, rows)
       proof = dict(layout=digest, checked_at=observed, fits=fits)
       sign(proof, add_data=True, use_digest=True)  # Legacy heartbeat shadow mode does not enforce sender signatures.
     except Exception:
-      return  # Missing paths or an unsupported layout leave the coordinator's deadline in control.
+      return  # Failure leaves this attempt without a proof; a later probe may repair it.
     with self.lock:
-      if self.records.get(key) is not prior or not prior.get("active"):
-        return  # A start or supersession during filesystem I/O invalidates the sample.
-      if len(self._volume_capacity_samples) >= 64 and digest not in self._volume_capacity_samples:
-        self._volume_capacity_samples.pop(next(iter(self._volume_capacity_samples)))
-      self._volume_capacity_samples[digest] = (key, proof)
+      if (self._volume_capacity_samples.get(key) is pending and self.records.get(key) is prior
+          and prior.get("active")):  # A newer probe or superseding start wins over a slow result.
+        self._volume_capacity_samples[key] = (observed, proof)
 
   def volume_capacity_observations(self):
-    """Consume fresh operation-scoped storage observations for a direct heartbeat.
+    """Repeat fresh storage proofs on direct heartbeats while their workers remain retired.
 
     Parameters
     ----------
@@ -1124,10 +1126,14 @@ class DeploymentLifecycle:
     if not self._volume_capacity_samples or not self.lock.acquire(blocking=False):
       return {}  # Do not delay the heartbeat behind journal or worker cleanup I/O.
     try:
-      samples, self._volume_capacity_samples = self._volume_capacity_samples, {}
       now = time.time()
-      return {digest: proof for digest, (key, proof) in samples.items()
-              if 0 <= now - proof["checked_at"] <= 60 and self.records.get(key, {}).get("active")}
+      result = {}
+      for key, (observed, proof) in list(self._volume_capacity_samples.items()):
+        if not (0 <= now - observed <= 60 and self.records.get(key, {}).get("active")):
+          del self._volume_capacity_samples[key]  # Stopped attempts and samples have independent lifetimes.
+        elif proof is not None:
+          result[proof["layout"]] = proof.copy()  # Reuse the signed time without sharing the cache with callers.
+      return result
     finally:
       self.lock.release()
 

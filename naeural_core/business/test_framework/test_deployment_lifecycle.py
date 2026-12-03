@@ -178,8 +178,26 @@ class DeploymentLifecycleTest(unittest.TestCase):
       result = self.lifecycle.volume_capacity_observations()
       self.assertEqual(result["layout"]["fits"], True)
       self.assertEqual(result["layout"]["checked_at"], 1000)
-      self.assertEqual(self.lifecycle.volume_capacity_observations(), {})  # A new frame requires new evidence.
+      self.assertEqual(self.lifecycle.volume_capacity_observations(), result)  # Reuse the same signed timestamp.
+      measure.return_value = ("layout", False)
+      probe()  # A new negative result must replace the earlier fit immediately.
+      self.assertFalse(self.lifecycle.volume_capacity_observations()["layout"]["fits"])
+      def resample_during_measurement(*_):
+        measure.side_effect = None  # The second probe finishes first with a newer negative observation.
+        measure.return_value = ("other-layout", False)
+        probe(command | {"volume_rows": [["changed"]]})
+        return "layout", True  # This older result must not overwrite the new layout.
+      measure.side_effect = resample_during_measurement
       probe()
+      self.assertEqual(list(self.lifecycle.volume_capacity_observations()), ["other-layout"])
+      self.assertFalse(self.lifecycle.volume_capacity_observations()["other-layout"]["fits"])
+      measure.side_effect = OSError("backing temporarily unavailable")
+      probe()  # An unverifiable remeasurement withdraws the cached result.
+      self.assertEqual(self.lifecycle.volume_capacity_observations(), {})
+      measure.side_effect = None
+      measure.return_value = ("layout", True)
+      probe()  # A successful retry establishes capacity again.
+      self.assertTrue(self.lifecycle.volume_capacity_observations()["layout"]["fits"])
     self.assertEqual(self.lifecycle.volume_capacity_observations(), {})  # The expired observation was dropped.
     probe()
     self.lifecycle.admit(config("start", attempt="deploy", revision=2), "oracle", True)

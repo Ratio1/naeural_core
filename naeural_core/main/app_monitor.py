@@ -636,7 +636,7 @@ class ApplicationMonitor(DecentrAIObject):
     
     total_time = self.owner.running_time
     timestamp = self.log.now_str(nice_print=False)
-    # Consume observations before stamping this frame. Only opaque layout digests leave the worker.
+    # Read fresh observations before stamping this frame. Only opaque layout digests leave the worker.
     shmem = getattr(self.owner, "_app_shmem", {})
     service = shmem.get(SERVICE_KEY) if isinstance(shmem, dict) else None
     volume_samples = service.volume_capacity_observations() if service is not None else {}

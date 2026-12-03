@@ -152,7 +152,7 @@ class _FullPathHarness:
         "verify_canon_stats.json",
       )
     self.formatters = IOFormatterWrapper(self.log)
-    self.buffer = ObservableMessageBuffer(capacity=max(message_count, 1))
+    self.buffer = ObservableMessageBuffer(capacity=max(message_count, 1), stamp_heartbeats=True)
     self.wrapper = MQTTWrapper(
       log=_QuietCommLog(),
       config=_mqtt_config(),
@@ -170,6 +170,7 @@ class _FullPathHarness:
       verify_message=self._verify,
       decode_message=self._decode,
       register_heartbeat=self._register,
+      register_verified_heartbeat=self._register,
       decompress_text=self.log.decompress_text,
       normalize_address=self._normalize_address,
       auth_mode="enforce",
@@ -257,6 +258,32 @@ class _FullPathHarness:
 
 
 class TestHeartbeatIngressFullPath(unittest.TestCase):
+
+  def test_capacity_receipt_tracks_verified_monotonic_sender_samples(self):
+    from unittest.mock import patch
+    from naeural_core.main.net_mon import CAPACITY_OBSERVATION
+
+    harness = _FullPathHarness(1, auth_workers=1)  # One cached hash deliberately exercises eviction.
+    self.addCleanup(harness.close)
+    netmon = harness.netmon_harness.netmon
+
+    def deliver(index, received, mode="enforce"):
+      raw, stamp, sender = harness.build_message(index)
+      harness.admitted_at[stamp] = time.perf_counter()
+      harness.processor._auth_mode = mode
+      with patch("naeural_core.comm.message_buffer.time", return_value=received):
+        harness.deliver(raw)
+      harness.processor.process(harness.buffer.popleft())  # Processing can occur much later than admission.
+      return netmon.network_node_last_heartbeat(sender)
+
+    self.assertEqual(deliver(5, 100.)[CAPACITY_OBSERVATION][1], 100.)
+    self.assertEqual(deliver(5, 140.)[CAPACITY_OBSERVATION][1], 100.)  # A duplicate cannot refresh the observation.
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(1, 150.))  # Distinct signed, older sender timestamp.
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(6, 160., mode="off"))
+    self.assertEqual(deliver(7, 170., mode="shadow")[CAPACITY_OBSERVATION][1], 170.)
+    netmon._set_network_heartbeats(netmon._snapshot_network_heartbeats_for_save())
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(2, 200.))  # The persisted high-water mark still applies.
+    self.assertEqual(deliver(8, 205.)[CAPACITY_OBSERVATION][1], 205.)
 
   def test_exact_memory_advertisement_tracks_the_authenticated_latest_frame(self):
     harness = _FullPathHarness(7, sender_count=1, auth_workers=1)

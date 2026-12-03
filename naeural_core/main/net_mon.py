@@ -12,13 +12,51 @@ from time import time, sleep, monotonic
 from copy import deepcopy
 from collections import deque, OrderedDict
 from itertools import islice
-from datetime import datetime as dt, timedelta
+from datetime import datetime as dt, timedelta, timezone
+from zoneinfo import ZoneInfo
 from naeural_core import DecentrAIObject
 from naeural_core import constants as ct
 from naeural_core.bc import DefaultBlockEngine, BCct
 
 from .epochs_manager import EpochsManager
 from naeural_core.comm.heartbeat_ingress import EXACT_MEMORY_AT
+
+# Receiver-owned fields. Only the watermark survives a process restart.
+CAPACITY_OBSERVATION = "DEPLOYMENT_CAPACITY_OBSERVATION"
+CAPACITY_WATERMARK = "_DEPLOYMENT_CAPACITY_WATERMARK"
+
+
+def _capacity_sender_time(heartbeat):
+  """Read the worker clock for causal ordering within a signed capacity observation.
+
+  Parameters
+  ----------
+  heartbeat : dict
+    Decoded sender timestamp and timezone.
+
+  Returns
+  -------
+  float or None
+    Seconds on the worker, or None for an incomplete or ambiguous observation.
+
+  Examples
+  --------
+  >>> _capacity_sender_time({})
+  """
+  try:
+    wall = dt.fromisoformat(heartbeat[ct.HB.CURRENT_TIME])
+    name = heartbeat.get(ct.PAYLOAD_DATA.EE_TZ)
+    offset = str(heartbeat.get(ct.PAYLOAD_DATA.EE_TIMEZONE, "")).removeprefix("UTC").replace("--", "-")
+    zone = ZoneInfo(name) if name else timezone(timedelta(hours=float(offset or "0")))
+    candidates = {wall.replace(tzinfo=zone, fold=f).timestamp() for f in (0, 1)}
+    if len(candidates) == 1 and (name or offset):
+      return candidates.pop()
+    # Resolve repeated autumn wall times only when the signed offset identifies the fold.
+    explicit = wall.replace(tzinfo=timezone(timedelta(hours=float(offset)))).timestamp()
+    return explicit if explicit in candidates else None
+  except (KeyError, ValueError, TypeError, OSError, OverflowError):
+    return None
+
 
 UNUSEFULL_HB_KEYS = [
   ct.HB.DEVICE_LOG,
@@ -485,6 +523,7 @@ class NetworkMonitor(DecentrAIObject):
             heartbeats = heartbeats[-1:]
           # also compacts files saved before HISTORY_HB_KEYS existed
           heartbeats[:-1] = [self.__compact_history_heartbeat(hb) for hb in heartbeats[:-1]]
+          heartbeats[-1].pop(CAPACITY_OBSERVATION, None)  # A saved measurement has no new receipt.
           heartbeats[-1].pop(EXACT_MEMORY_AT, None)  # A saved snapshot cannot establish a parser after restart.
           for key_to_delete in UNUSEFULL_HB_KEYS:
             heartbeats[-1].pop(key_to_delete, None)
@@ -730,6 +769,7 @@ class NetworkMonitor(DecentrAIObject):
     local_timezone=None,
     local_owner_only=False,
     exact_memory_at=None,
+    capacity_received_at=None,
   ):
     """
     Register a heartbeat in the local network monitor cache.
@@ -786,6 +826,9 @@ class NetworkMonitor(DecentrAIObject):
     else:
       data.pop(EXACT_MEMORY_AT, None)  # Remove legacy, unverified and persisted values after decoding.
 
+    data.pop(CAPACITY_OBSERVATION, None)  # Discard wire values, including those from a compressed payload.
+    data.pop(CAPACITY_WATERMARK, None)
+
     __eeid = data.get(ct.EE_ID, MISSING_ID)
     __addr_no_prefix = self.__remove_address_prefix(addr) 
     
@@ -812,6 +855,14 @@ class NetworkMonitor(DecentrAIObject):
       # deep-copying the freshly decoded payload while still protecting against
       # caller-owned envelope objects being mutated elsewhere.
       hb_work = self.__build_hb_storage_snapshot(data, owned_keys=owned_keys)
+      watermark = hb_deque[-1].get(CAPACITY_WATERMARK) if hb_deque else None
+      if type(capacity_received_at) in (float, int):
+        sampled = _capacity_sender_time(data)
+        if sampled is not None and (watermark is None or sampled > watermark):
+          hb_work[CAPACITY_OBSERVATION] = [sampled, capacity_received_at]  # Reordered frames cannot renew freshness.
+          watermark = sampled
+      if watermark is not None:
+        hb_work[CAPACITY_WATERMARK] = watermark  # Keep the fence even across unsigned or out-of-order diagnostics.
       if update_received_time:
         # save the timestamp when received the heartbeat,
         # helpful to know when computing the availability score
@@ -1527,8 +1578,9 @@ class NetworkMonitor(DecentrAIObject):
       observed = heartbeat.get(EXACT_MEMORY_AT)
       return type(observed) is int and 0 <= time() - observed <= 60  # Reject both delayed and future frames.
 
-    def register_heartbeat(self, addr, data, exact_memory_at=None):
-      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True, exact_memory_at=exact_memory_at)
+    def register_heartbeat(self, addr, data, exact_memory_at=None, capacity_received_at=None):
+      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True, exact_memory_at=exact_memory_at,
+                                             capacity_received_at=capacity_received_at)
       if epoch_data is not None:
         # Epochs must observe the same decoded heartbeat view that netmon stores;
         # the compressed MQTT envelope may not carry every canonical HB field.
@@ -2815,7 +2867,9 @@ class NetworkMonitor(DecentrAIObject):
           for addr in current_heartbeats:
             for data in current_heartbeats[addr]:
               # TODO: replace register_heartbeat with something simpler
-              self.__register_heartbeat(addr, data, update_received_time=False, exact_memory_at=data.get(EXACT_MEMORY_AT))  # Already authenticated live frames.
+              observation = data.get(CAPACITY_OBSERVATION)  # Only reinsert the original receipt of a live frame.
+              self.__register_heartbeat(addr, data, update_received_time=False, exact_memory_at=data.get(EXACT_MEMORY_AT),
+                                        capacity_received_at=observation[1] if observation else None)
           # unlock the NETMON_MUTEX
           # end for
           result = True

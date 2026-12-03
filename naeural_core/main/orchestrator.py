@@ -2237,7 +2237,7 @@ class Orchestrator(DecentrAIObject,
 
   def close_main_loop(self):
     """
-    Close the node: stop communication, plugins, serving and capture, then the state saver.
+    Stop node managers, cancel pending R1FS relay retries and then stop the state saver.
 
     First asks the SerializationManager for the last run of the saves registered for the stop (the network
     monitor's status): each runs on its own thread while the node closes. Then sends the SHUTDOWN-status
@@ -2274,6 +2274,10 @@ class Orchestrator(DecentrAIObject,
       self._serving_manager.stop_all_servers()
     if self._capture_manager is not None:
       self._capture_manager.close()
+    # Cancel SDK-owned retries after their clients have closed. Older SDKs have no shutdown hook.
+    close_r1fs = getattr(getattr(self, "_r1fs_engine", None), "close", None)
+    if callable(close_r1fs):
+      close_r1fs()
     # Last step: let the state saves that are being written finish, among them the last runs started at the
     # top (the network monitor's status), at most 60 s for all of them, so the node does not exit in the
     # middle of one. Plugins that save on close made their final saves when they closed above.

@@ -306,7 +306,7 @@ class BaseCommThread(
 
     if self.receives_heartbeat_channel:
       self._recv_buff = ObservableMessageBuffer(
-        capacity=self.cfg_heartbeat_ingress_queue_size,
+        capacity=self.cfg_heartbeat_ingress_queue_size, stamp_heartbeats=True,
       )
 
     self._heavy_ops_manager = self.shmem['heavy_ops_manager']
@@ -815,7 +815,8 @@ class BaseCommThread(
     )
 
   def _authenticate_raw_heartbeat_message(self, raw_message):
-    incoming_len = len(raw_message) if hasattr(raw_message, '__len__') else 0
+    payload = getattr(raw_message, "payload", raw_message)  # Account for the original wire bytes.
+    incoming_len = len(payload) if hasattr(payload, '__len__') else 0
     self.add_incoming(incoming_len)
     return self._heartbeat_ingress_processor.authenticate(raw_message)
 
@@ -837,6 +838,8 @@ class BaseCommThread(
         verify_message=self._verify_heartbeat_message,
         decode_message=self._decode_heartbeat_message,
         register_heartbeat=self._network_monitor.register_heartbeat,
+        register_verified_heartbeat=self._network_monitor.register_heartbeat,
+        capacity_requested=getattr(self._network_monitor, "capacity_observation_requested", None),
         decompress_text=self.log.decompress_text,
         normalize_address=self._normalize_heartbeat_address,
         auth_mode=self.cfg_heartbeat_auth_mode,

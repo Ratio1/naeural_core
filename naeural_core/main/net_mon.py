@@ -861,6 +861,8 @@ class NetworkMonitor(DecentrAIObject):
         self.__network_heartbeats[__addr_no_prefix] = deque(maxlen=self.HB_HISTORY)
       #endif
       hb_deque = self.__network_heartbeats[__addr_no_prefix]
+      watermark = hb_deque[-1].get(CAPACITY_WATERMARK) if hb_deque else None  # Carry the last verified worker time.
+      newer_capacity = sampled is not None and (watermark is None or sampled > watermark)
       remote_ts = data.get(ct.PAYLOAD_DATA.EE_TIMESTAMP)
       epoch = data.get(CAPACITY_SAMPLED_AT)  # Legacy frames retain wall-time duplicate detection.
       if remote_ts is not None:
@@ -871,15 +873,14 @@ class NetworkMonitor(DecentrAIObject):
           if prev_hb.get(ct.PAYLOAD_DATA.EE_TIMESTAMP) != remote_ts:
             continue  # Different transport wall timestamps cannot be duplicates.
           previous_epoch = prev_hb.get(CAPACITY_SAMPLED_AT)
-          # Only distinguish a wall-time collision when both authenticated epochs are available.
-          if epoch is None or previous_epoch is None or epoch == previous_epoch:
+          # A legacy or diagnostic entry may lack an epoch. Admit only newer verified epochs across a collision.
+          if epoch is None or not newer_capacity or epoch == previous_epoch:
             return None
       # Store a detached snapshot. For normal compressed heartbeats this avoids
       # deep-copying the freshly decoded payload while still protecting against
       # caller-owned envelope objects being mutated elsewhere.
       hb_work = self.__build_hb_storage_snapshot(data, owned_keys=owned_keys)
-      watermark = hb_deque[-1].get(CAPACITY_WATERMARK) if hb_deque else None
-      if sampled is not None and (watermark is None or sampled > watermark):
+      if newer_capacity:
         hb_work[CAPACITY_OBSERVATION] = [sampled, capacity_received_at]  # Reordered frames cannot renew freshness.
         watermark = sampled
       if watermark is not None:

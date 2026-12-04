@@ -264,8 +264,9 @@ class TestHeartbeatIngressFullPath(unittest.TestCase):
   def test_signed_epochs_distinguish_repeated_transport_wall_time(self):
     """Admit both occurrences of an authenticated worker's repeated hour.
 
-    A summer-cached offset appears in both frames. A re-signed duplicate
-    within the second occurrence must retain the original queue receipt.
+    A summer-cached offset appears in both frames. The first occurrence
+    may be a diagnostic, and a repeat in either occurrence must never
+    replace a trusted newer receipt.
 
     Parameters
     ----------
@@ -285,30 +286,78 @@ class TestHeartbeatIngressFullPath(unittest.TestCase):
     # Bucharest's first and second 03:30 on October 25, 2026 share a wall string.
     stamp = "2026-10-25 03:30:00.000000"
     first_epoch, second_epoch = 1792888200., 1792891800.
-    harness = _FullPathHarness(8, auth_workers=1)
-    self.addCleanup(harness.close)
-    netmon = harness.netmon_harness.netmon
-    for sequence, sampled, received, expected in (
-      (1, first_epoch, 101., [first_epoch, 101.]),
-      (2, second_epoch, 201., [second_epoch, 201.]),
-      (3, second_epoch, 250., [second_epoch, 201.]),
-    ):
+    def deliver(harness, sequence, sampled, received, corrupt=False):
+      """Deliver one signed fixture frame through the ordinary receive queue.
+
+      Use the shared repeated wall time with or without the explicit epoch.
+
+      Parameters
+      ----------
+      harness : _FullPathHarness
+        Isolated receive stack.
+      sequence : int
+        Frame fixture index for a distinct signed payload.
+      sampled : float, str or None
+        Explicit worker epoch or malformed fixture. None omits the field.
+      received : float
+        Coordinator queue receipt time.
+      corrupt : bool, optional
+        Change a harmless signed field after serialization for the shadow case.
+
+      Returns
+      -------
+      dict
+        Latest stored heartbeat for the sender.
+
+      Examples
+      --------
+      >>> deliver(harness, 1, first_epoch, 101.)  # doctest: +SKIP
+      """
       # Each signed envelope has a fresh hash but identical transport wall metadata.
       raw, _, sender = harness.build_message(sequence)
       wire = json.loads(raw)
       body = json.loads(harness.log.decompress_text(wire[ct.HB.ENCODED_DATA]))
       body.update({
-        CAPACITY_SAMPLED_AT: sampled, ct.HB.CURRENT_TIME: stamp, ct.PAYLOAD_DATA.EE_TIMESTAMP: stamp,
+        ct.HB.CURRENT_TIME: stamp, ct.PAYLOAD_DATA.EE_TIMESTAMP: stamp,
         ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+3", ct.PAYLOAD_DATA.EE_TZ: "Europe/Bucharest",
       })
+      if sampled is not None:
+        body[CAPACITY_SAMPLED_AT] = sampled  # Legacy reports omit the absolute timestamp.
       wire[ct.HB.ENCODED_DATA] = harness.log.compress_text(json.dumps(body))
       wire[ct.PAYLOAD_DATA.EE_TIMESTAMP] = stamp
       harness.block_engines[0].sign(wire, add_data=True, use_digest=True)
+      if corrupt:
+        wire[ct.EE_ID] = "unverified-fixture"  # Shadow accepts the diagnostic without a trusted capacity receipt.
       harness.admitted_at[stamp] = time.perf_counter()
       with patch("naeural_core.comm.message_buffer.time", return_value=received):
         harness.deliver(json.dumps(wire))
       self.assertEqual(harness.processor.process(harness.buffer.popleft()), "committed")
-      self.assertEqual(netmon.network_node_last_heartbeat(sender)[CAPACITY_OBSERVATION], expected)
+      return harness.netmon_harness.netmon.network_node_last_heartbeat(sender)
+
+    # Test the state of the earlier matching history entry under every ingress path.
+    for label, mode, advertised, corrupt, trusted in (
+      ("verified", "enforce", first_epoch, False, True),
+      ("legacy", "enforce", None, False, True),
+      ("malformed", "enforce", "invalid", False, False),
+      ("unverified", "shadow", first_epoch, True, False),
+      ("pre-request", "off", first_epoch, False, False),
+    ):
+      with self.subTest(first=label):
+        harness = _FullPathHarness(8, auth_workers=1)
+        try:
+          harness.processor._auth_mode = mode
+          first = deliver(harness, 1, advertised, 101., corrupt=corrupt)
+          self.assertEqual(first.get(CAPACITY_OBSERVATION), [first_epoch, 101.] if trusted else None)
+          if mode == "off":
+            # Only the later frame is verified when a real capacity request scopes the sender.
+            netmon = harness.netmon_harness.netmon
+            netmon.request_capacity_observation(harness.block_engines[0].address)
+          # A new verified epoch can qualify. A re-signed repeat and an older fold cannot replace its receipt.
+          for sequence, sampled, received in ((2, second_epoch, 201.), (3, second_epoch, 250.), (4, first_epoch, 251.)):
+            latest = deliver(harness, sequence, sampled, received)
+            self.assertEqual(latest.get(CAPACITY_OBSERVATION), [second_epoch, 201.])
+        finally:
+          harness.close()
 
   def test_capacity_receipt_tracks_verified_monotonic_sender_samples(self):
     from unittest.mock import patch

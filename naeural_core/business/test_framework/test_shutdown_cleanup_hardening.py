@@ -568,6 +568,35 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     self.assertEqual(redact_command("echo 8088 0 PATH=origin/0/next", {"EE_GITVER": "0"}),
                      "echo 8088 [REDACTED] PATH=[REDACTED]")
 
+  def test_inference_token_list_uses_existing_credential_boundaries(self):
+    """Protect configured inference entries and IPinfo aliases independently.
+
+    Compare inherited environment and command diagnostics with one long and
+    one short inference entry. Public names stay available.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestTunnelShutdownHardening().test_inference_token_list_uses_existing_credential_boundaries()
+    """
+    # Incidental short matches inside ordinary words do not suppress required paths or public options.
+    safe = {"PATH": "/opt/xytools/bin", "HOME": "/opt/xyuser", "PUBLIC_TOKENIZER": "xytools"}
+    # Confirm the setting name case-insensitively and apply the inference consumer's list syntax.
+    parent = dict(safe, inference_api_token=" fixture-inference-long, , xy ", IPINFO_TOKEN="fixture-location",
+                  LONG_COPY="route/fixture-inference-long/end", SHORT_COPY="route/xy/end",
+                  LOCATION_COPY="fixture-location")
+    self.assertEqual(child_environment(parent), safe)
+    # Each complete entry and the IPinfo value must also be kept out of normal command diagnostics.
+    cmd = "tool xytools route/xy/end endpoint=fixture-inference-long fixture-location"
+    self.assertEqual(redact_command(cmd, parent), "tool xytools route/[REDACTED]/end endpoint=[REDACTED] [REDACTED]")
+
   def test_short_credentials_preserve_unrelated_words_in_child_settings(self):
     """Distinguish copied short credentials from ordinary letters in child settings.
 

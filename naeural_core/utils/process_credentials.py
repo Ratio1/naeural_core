@@ -25,6 +25,9 @@ CREDENTIAL_ENV_NAMES = frozenset({
   "EE_OPENAI_API_KEY",
   "EE_HF_TOKEN",
   "HF_TOKEN",
+  # Inference API access and IPinfo geolocation use non-EE node settings.
+  "INFERENCE_API_TOKEN",
+  "IPINFO_TOKEN",
   "EE_ORACLE_R1FS_SECRET",
   "EE_SWARM_KEY_CONTENT_BASE64",
   # The host credential store reads the key. Its key ID and version are ordinary metadata.
@@ -111,6 +114,38 @@ def configured_credential_env_names(environment):
   return frozenset(name for name in environment if name.upper() in CREDENTIAL_ENV_NAMES)
 
 
+def configured_credential_values(environment):
+  """Collect the literals represented by confirmed credential settings.
+
+  The inference API accepts a comma-separated list. Each nonempty trimmed
+  entry is independently usable, so keep those entries private as well.
+
+  Parameters
+  ----------
+  environment : collections.abc.Mapping
+    Node or application environment to inspect.
+
+  Returns
+  -------
+  set of str
+    Nonempty credential values.
+
+  Examples
+  --------
+  >>> "first" in configured_credential_values({"INFERENCE_API_TOKEN": "first, second"})
+  True
+  """
+  values = set()
+  for name in configured_credential_env_names(environment):
+    value = environment[name]  # Match values under their original spelling.
+    if not isinstance(value, str) or not value:
+      continue  # Empty and non-text settings cannot supply command literals.
+    values.add(value)  # Keep the whole configured value available for masking.
+    if name.upper() == "INFERENCE_API_TOKEN":
+      values.update(token for part in value.split(",") if (token := part.strip()))  # Match the API's parser.
+  return values
+
+
 def _environment_contains_credential(value, secret):
   """Recognize a known credential in an environment value.
 
@@ -192,6 +227,7 @@ def child_environment(environment, extra_values=()):
   """Copy only environment settings safe for an unrelated child process.
 
   Remove named credentials, aliases and values embedding a credential.
+  A configured inference token list contributes its individual entries.
   For one to three characters, recognize a complete component so ordinary
   words containing the same characters can still reach the child.
 
@@ -224,8 +260,8 @@ def child_environment(environment, extra_values=()):
   """
   # Identify all named credentials once so ordinary keys need only a literal value check.
   names = configured_credential_env_names(environment)
-  # An empty credential is harmless and does not suppress unrelated empty settings.
-  values = {environment[name] for name in names if environment[name]}
+  # Use configured credential literals, including individual inference tokens.
+  values = configured_credential_values(environment)
   # The explicitly scoped tunnel secret may occur under an otherwise ordinary name.
   values.update(value for value in extra_values if isinstance(value, str) and value)
   # Both inherited and scoped credentials receive the same copy and component checks.
@@ -322,7 +358,7 @@ def redact_command(command, environment, extra_values=()):
   # Match longer complete values first to avoid disclosing the remainder of overlapping credentials.
   secrets = {value for value in extra_values if isinstance(value, str)}
   # Include credentials declared by name in the calling process or app environment.
-  secrets.update(environment[name] for name in configured_credential_env_names(environment) if isinstance(environment[name], str))
+  secrets.update(configured_credential_values(environment))
   # Ignore empty and non-string values which cannot appear verbatim in command text.
   literals = sorted((secret for secret in secrets if isinstance(secret, str) and secret), key=len, reverse=True)
   # A short credential must be a complete component so ordinary command words remain visible.

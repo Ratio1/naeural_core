@@ -2,7 +2,8 @@ import os
 import shutil
 import subprocess
 from naeural_core.utils.process_credentials import (
-  child_environment, configured_credential_env_names, launch_with_tunnel_token, redact_command, redact_environment_value,
+  child_environment, configured_credential_env_names, configured_credential_values, launch_with_tunnel_token,
+  redact_command, redact_environment_value,
 )
 import tempfile
 import psutil
@@ -424,7 +425,7 @@ class BaseWebAppPlugin(
     # Keep both app and node values when a confirmed credential name was overridden.
     prepared = self.prepared_env or {}
     # App-only credentials can be referenced by commands without a named secret option.
-    return redact_command(command, os.environ, extra_values=(prepared[key] for key in configured_credential_env_names(prepared)))
+    return redact_command(command, os.environ, extra_values=configured_credential_values(prepared))
 
   def __wait_for_command(self, process, timeout):
     process_finished = False
@@ -1564,8 +1565,8 @@ class BaseWebAppPlugin(
     # endif src_dir is not None
 
     # Keep both values if the app supplies a different credential under an inherited credential name.
-    snapshot_credentials = [scope[key] for scope in (os.environ, self.prepared_env, self.base_env)
-                            for key in configured_credential_env_names(scope)]
+    snapshot_credentials = set().union(*(configured_credential_values(scope)
+                                         for scope in (os.environ, self.prepared_env, self.base_env)))
     # Diagnostics can retain ordinary settings without persisting the real process environment.
     for filename, environment in ((".env", self.prepared_env), (".start_env_used", self.prepared_env),
                                   (".setup_env_used", self.base_env)):

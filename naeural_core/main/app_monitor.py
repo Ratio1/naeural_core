@@ -5,6 +5,7 @@ import numpy as np
 import gc
 
 from time import time
+from datetime import datetime
 
 from naeural_core import constants as ct
 
@@ -14,6 +15,8 @@ from naeural_core.utils.sys_mon import SystemMonitor
 from naeural_core import constants as ct
 
 from naeural_core.main.geoloc import GeoLocator
+from naeural_core.business.deployment_lifecycle import SERVICE_KEY
+from naeural_core.comm.heartbeat_ingress import CAPACITY_SAMPLED_AT, EXACT_MEMORY_AT
 
 MAX_LOG_SIZE = 10_000
 
@@ -565,12 +568,18 @@ class ApplicationMonitor(DecentrAIObject):
     Returns
     -------
     dict
-      Existing heartbeat schema, optionally compressed by the owner's policy.
+      Heartbeat including the sender epoch of the capacity sample, optionally
+      compressed by the owner's policy.
+
+    Examples
+    --------
+    >>> monitor.get_status(full=False)  # doctest: +SKIP
 
     Notes
     -----
     Device selection and performance text reuse this call's GPU observation.
-    No snapshot survives the call, and standalone device queries remain fresh.
+    Record one instant for the legacy local time string and the capacity
+    epoch so both occurrences of a repeated local hour remain distinguishable.
     """
     machine_ip = self.log.get_localhost_ip()
     machine_memory = round(self.log.total_memory,3)
@@ -635,7 +644,12 @@ class ApplicationMonitor(DecentrAIObject):
     
     total_time = self.owner.running_time
     timestamp = self.log.now_str(nice_print=False)
-    current_time = self.log.now_str(nice_print=True, short=False) # leave with milis - modify downstream if necessary
+    # Read fresh observations before stamping this frame. Only opaque layout digests leave the worker.
+    shmem = getattr(self.owner, "_app_shmem", {})
+    service = shmem.get(SERVICE_KEY) if isinstance(shmem, dict) else None
+    volume_samples = service.volume_capacity_observations() if service is not None else {}
+    sampled_at = time()  # Read the sender clock after collecting CPU, RAM and volume observations.
+    current_time = datetime.fromtimestamp(sampled_at).strftime(ct.HB.TIMESTAMP_FORMAT)  # Preserve the local wire format.
 
     n_payloads = self.dct_curr_nr[ct.NR_PAYLOADS]
     n_inferences = self.dct_curr_nr[ct.NR_INFERENCES]
@@ -773,6 +787,7 @@ class ApplicationMonitor(DecentrAIObject):
     dct_status = {
       #mandatory
       ct.HB.CURRENT_TIME      : current_time,
+      CAPACITY_SAMPLED_AT     : sampled_at,  # Sign the unambiguous collection instant with the heartbeat.
       
       ct.HB.EE_ADDR           : address,
       ct.HB.EE_WHITELIST      : whitelist,
@@ -858,6 +873,8 @@ class ApplicationMonitor(DecentrAIObject):
     process_tags(location_datacenter_tags)
     # End Node Tags
 
+    if volume_samples:
+      dct_status["DEPLOYMENT_VOLUME_CAPACITY_V1"] = volume_samples  # Full and compressed direct heartbeats.
     dct_ext_status = {    
       ct.HB.TIMERS            : str_timers,
     }
@@ -885,6 +902,10 @@ class ApplicationMonitor(DecentrAIObject):
     else:
       dct_status[ct.HB.HEARTBEAT_VERSION] = ct.HB.V1
       
+    if callable(getattr(ct, "DEPLOYMENT_MEMORY_LIMITS", None)):
+      # Keep the optional observation in the signed outer envelope for both compressed and full heartbeats.
+      dct_status[EXACT_MEMORY_AT] = int(time())
+
     if not self.first_payload_prepared:
       self.__first_payload_prepared = True
       self.P("First hb for {}".format(address), boxed=True)

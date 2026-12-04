@@ -1,7 +1,7 @@
 from collections import deque
 from dataclasses import dataclass
 from threading import Condition
-from time import monotonic
+from time import monotonic, time
 
 
 @dataclass(frozen=True)
@@ -28,10 +28,18 @@ class _MessageEntry:
   admitted_at: float
 
 
+@dataclass(frozen=True)
+class ReceivedHeartbeat:
+  """Local receipt of a raw heartbeat before verification or queue delay."""
+
+  payload: object
+  received_at: float
+
+
 class ObservableMessageBuffer:
   """Thread-safe bounded FIFO that rejects newest instead of evicting oldest."""
 
-  def __init__(self, capacity, clock=monotonic):
+  def __init__(self, capacity, clock=monotonic, stamp_heartbeats=False):
     capacity = int(capacity)
     if capacity <= 0:
       raise ValueError("Message buffer capacity must be greater than zero")
@@ -40,6 +48,7 @@ class ObservableMessageBuffer:
 
     self._capacity = capacity
     self._clock = clock
+    self._stamp_heartbeats = stamp_heartbeats
     self._entries = deque()
     self._condition = Condition()
     self._admitted = 0
@@ -78,7 +87,7 @@ class ObservableMessageBuffer:
         return False
 
       self._entries.append(_MessageEntry(
-        payload=payload,
+        payload=ReceivedHeartbeat(payload, time()) if self._stamp_heartbeats else payload,
         admitted_at=self._clock(),
       ))
       self._admitted += 1

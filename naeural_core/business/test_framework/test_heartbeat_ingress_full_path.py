@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from naeural_core import constants as ct
 from naeural_core.comm.heartbeat_ingress import (
+  CAPACITY_SAMPLED_AT,
+  EXACT_MEMORY_AT,
   HeartbeatIngressProcessor,
   HeartbeatIngressWorker,
 )
@@ -151,7 +153,7 @@ class _FullPathHarness:
         "verify_canon_stats.json",
       )
     self.formatters = IOFormatterWrapper(self.log)
-    self.buffer = ObservableMessageBuffer(capacity=max(message_count, 1))
+    self.buffer = ObservableMessageBuffer(capacity=max(message_count, 1), stamp_heartbeats=True)
     self.wrapper = MQTTWrapper(
       log=_QuietCommLog(),
       config=_mqtt_config(),
@@ -169,6 +171,8 @@ class _FullPathHarness:
       verify_message=self._verify,
       decode_message=self._decode,
       register_heartbeat=self._register,
+      register_verified_heartbeat=self._register,
+      capacity_requested=self.netmon_harness.netmon.capacity_observation_requested,
       decompress_text=self.log.decompress_text,
       normalize_address=self._normalize_address,
       auth_mode="enforce",
@@ -196,14 +200,14 @@ class _FullPathHarness:
     formatter = self.formatters.get_required_formatter_from_payload(message)
     return formatter.decode_output(message)
 
-  def _register(self, address, message):
+  def _register(self, address, message, **observations):
     timestamp = message[ct.PAYLOAD_DATA.EE_TIMESTAMP]
     self.commit_order.append(timestamp)
     self.commit_addresses.append(address)
     self.commit_latencies.append(
       time.perf_counter() - self.admitted_at[timestamp]
     )
-    self.netmon_harness.netmon.register_heartbeat(address, message)
+    self.netmon_harness.netmon.register_heartbeat(address, message, **observations)
 
   def _normalize_address(self, address):
     if not isinstance(address, str):
@@ -256,6 +260,163 @@ class _FullPathHarness:
 
 
 class TestHeartbeatIngressFullPath(unittest.TestCase):
+
+  def test_signed_epochs_distinguish_repeated_transport_wall_time(self):
+    """Admit both occurrences of an authenticated worker's repeated hour.
+
+    A summer-cached offset appears in both frames. The first occurrence
+    may be a diagnostic, and a repeat in either occurrence must never
+    replace a trusted newer receipt.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestHeartbeatIngressFullPath().test_signed_epochs_distinguish_repeated_transport_wall_time()
+    """
+    from unittest.mock import patch
+    from naeural_core.main.net_mon import CAPACITY_OBSERVATION
+
+    # Bucharest's first and second 03:30 on October 25, 2026 share a wall string.
+    stamp = "2026-10-25 03:30:00.000000"
+    first_epoch, second_epoch = 1792888200., 1792891800.
+    def deliver(harness, sequence, sampled, received, corrupt=False):
+      """Deliver one signed fixture frame through the ordinary receive queue.
+
+      Use the shared repeated wall time with or without the explicit epoch.
+
+      Parameters
+      ----------
+      harness : _FullPathHarness
+        Isolated receive stack.
+      sequence : int
+        Frame fixture index for a distinct signed payload.
+      sampled : float, str or None
+        Explicit worker epoch or malformed fixture. None omits the field.
+      received : float
+        Coordinator queue receipt time.
+      corrupt : bool, optional
+        Change a harmless signed field after serialization for the shadow case.
+
+      Returns
+      -------
+      dict
+        Latest stored heartbeat for the sender.
+
+      Examples
+      --------
+      >>> deliver(harness, 1, first_epoch, 101.)  # doctest: +SKIP
+      """
+      # Each signed envelope has a fresh hash but identical transport wall metadata.
+      raw, _, sender = harness.build_message(sequence)
+      wire = json.loads(raw)
+      body = json.loads(harness.log.decompress_text(wire[ct.HB.ENCODED_DATA]))
+      body.update({
+        ct.HB.CURRENT_TIME: stamp, ct.PAYLOAD_DATA.EE_TIMESTAMP: stamp,
+        ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+3", ct.PAYLOAD_DATA.EE_TZ: "Europe/Bucharest",
+      })
+      if sampled is not None:
+        body[CAPACITY_SAMPLED_AT] = sampled  # Legacy reports omit the absolute timestamp.
+      wire[ct.HB.ENCODED_DATA] = harness.log.compress_text(json.dumps(body))
+      wire[ct.PAYLOAD_DATA.EE_TIMESTAMP] = stamp
+      harness.block_engines[0].sign(wire, add_data=True, use_digest=True)
+      if corrupt:
+        wire[ct.EE_ID] = "unverified-fixture"  # Shadow accepts the diagnostic without a trusted capacity receipt.
+      harness.admitted_at[stamp] = time.perf_counter()
+      with patch("naeural_core.comm.message_buffer.time", return_value=received):
+        harness.deliver(json.dumps(wire))
+      self.assertEqual(harness.processor.process(harness.buffer.popleft()), "committed")
+      return harness.netmon_harness.netmon.network_node_last_heartbeat(sender)
+
+    # Test the state of the earlier matching history entry under every ingress path.
+    for label, mode, advertised, corrupt, trusted in (
+      ("verified", "enforce", first_epoch, False, True),
+      ("legacy", "enforce", None, False, True),
+      ("malformed", "enforce", "invalid", False, False),
+      ("unverified", "shadow", first_epoch, True, False),
+      ("pre-request", "off", first_epoch, False, False),
+    ):
+      with self.subTest(first=label):
+        harness = _FullPathHarness(8, auth_workers=1)
+        try:
+          harness.processor._auth_mode = mode
+          first = deliver(harness, 1, advertised, 101., corrupt=corrupt)
+          self.assertEqual(first.get(CAPACITY_OBSERVATION), [first_epoch, 101.] if trusted else None)
+          if mode == "off":
+            # Only the later frame is verified when a real capacity request scopes the sender.
+            netmon = harness.netmon_harness.netmon
+            netmon.request_capacity_observation(harness.block_engines[0].address)
+          # A new verified epoch can qualify. A re-signed repeat and an older fold cannot replace its receipt.
+          for sequence, sampled, received in ((2, second_epoch, 201.), (3, second_epoch, 250.), (4, first_epoch, 251.)):
+            latest = deliver(harness, sequence, sampled, received)
+            self.assertEqual(latest.get(CAPACITY_OBSERVATION), [second_epoch, 201.])
+        finally:
+          harness.close()
+
+  def test_capacity_receipt_tracks_verified_monotonic_sender_samples(self):
+    from unittest.mock import patch
+    from naeural_core.main.net_mon import CAPACITY_OBSERVATION
+
+    harness = _FullPathHarness(1, auth_workers=1)  # One cached hash deliberately exercises eviction.
+    self.addCleanup(harness.close)
+    netmon = harness.netmon_harness.netmon
+
+    def deliver(index, received, mode="enforce"):
+      raw, stamp, sender = harness.build_message(index)
+      harness.admitted_at[stamp] = time.perf_counter()
+      harness.processor._auth_mode = mode
+      with patch("naeural_core.comm.message_buffer.time", return_value=received):
+        harness.deliver(raw)
+      harness.processor.process(harness.buffer.popleft())  # Processing can occur much later than admission.
+      return netmon.network_node_last_heartbeat(sender)
+
+    self.assertEqual(deliver(5, 100.)[CAPACITY_OBSERVATION][1], 100.)
+    self.assertEqual(deliver(5, 140.)[CAPACITY_OBSERVATION][1], 100.)  # A duplicate cannot refresh the observation.
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(1, 150.))  # Distinct signed, older sender timestamp.
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(6, 160., mode="off"))
+    self.assertEqual(deliver(7, 170., mode="shadow")[CAPACITY_OBSERVATION][1], 170.)
+    netmon._set_network_heartbeats(netmon._snapshot_network_heartbeats_for_save())
+    self.assertNotIn(CAPACITY_OBSERVATION, deliver(2, 200.))  # The persisted high-water mark still applies.
+    self.assertEqual(deliver(8, 205.)[CAPACITY_OBSERVATION][1], 205.)
+    addr = harness.block_engines[0].address
+    netmon.request_capacity_observation(addr)
+    self.assertEqual(deliver(9, 211., mode="off")[CAPACITY_OBSERVATION][1], 211.)
+    with patch.object(harness.processor, "_verify_message", side_effect=ValueError("invalid signature")):
+      self.assertNotIn(CAPACITY_OBSERVATION, deliver(10, 220., mode="off"))
+    with patch("naeural_core.main.net_mon.monotonic", return_value=time.monotonic() + 61):
+      self.assertNotIn(CAPACITY_OBSERVATION, deliver(11, 281., mode="off"))
+
+  def test_exact_memory_advertisement_tracks_the_authenticated_latest_frame(self):
+    harness = _FullPathHarness(7, sender_count=1, auth_workers=1)
+    self.addCleanup(harness.close)
+    netmon = harness.netmon_harness.netmon
+    observed = int(time.time())  # The worker stamps the observation inside its existing signed frame.
+    for idx, (age, mode, nested, expected) in enumerate((
+      (0, "enforce", False, True), (None, "enforce", False, False), (0, "shadow", True, True),
+      (61, "enforce", False, False), (-10, "enforce", False, False), (0, "off", False, False),
+      (0, "enforce", True, True),
+    )):
+      with self.subTest(age=age, mode=mode, nested=nested):
+        raw, timestamp, sender = harness.build_message(idx)
+        message = json.loads(raw)
+        if age is not None:
+          message[EXACT_MEMORY_AT] = observed - age
+        if nested:  # Aixp1 moves business fields under DATA before the envelope is signed.
+          message["DATA"] = {"ENCODED_DATA": message.pop("ENCODED_DATA"), EXACT_MEMORY_AT: message.pop(EXACT_MEMORY_AT)}
+          message.update(EE_FORMATTER="aixp1", EE_PAYLOAD_PATH=["node", None, None, None])
+        harness.block_engines[0].sign(message, add_data=True, use_digest=True)
+        harness.processor._auth_mode = mode
+        harness.admitted_at[timestamp] = time.perf_counter()
+        self.assertEqual(harness.processor.process(json.dumps(message)), "committed")
+        self.assertEqual(netmon.network_node_supports_exact_container_memory(sender), expected)
+    netmon._set_network_heartbeats(netmon._snapshot_network_heartbeats_for_save())  # Reload stored observations.
+    self.assertFalse(netmon.network_node_supports_exact_container_memory(sender))
 
   def test_signed_aixp1_compressed_identity_checked_before_netmon_epoch(self):
     harness = _FullPathHarness(3, sender_count=1, auth_workers=1)

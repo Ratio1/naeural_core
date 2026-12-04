@@ -12,6 +12,7 @@ from naeural_core.comm.message_buffer import ReceivedHeartbeat
 
 
 EXACT_MEMORY_AT = "CAR_INT64_AT"  # Sender-clock observation from an Edge runner with integer Docker limits.
+CAPACITY_SAMPLED_AT = "DEPLOYMENT_CAPACITY_SAMPLED_AT"  # Sender epoch of the CPU and RAM heartbeat sample.
 
 AUTH_MODES = ("off", "shadow", "enforce")
 TERMINAL_OUTCOMES = (

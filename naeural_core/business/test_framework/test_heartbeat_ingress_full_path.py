@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from naeural_core import constants as ct
 from naeural_core.comm.heartbeat_ingress import (
+  CAPACITY_SAMPLED_AT,
   EXACT_MEMORY_AT,
   HeartbeatIngressProcessor,
   HeartbeatIngressWorker,
@@ -259,6 +260,55 @@ class _FullPathHarness:
 
 
 class TestHeartbeatIngressFullPath(unittest.TestCase):
+
+  def test_signed_epochs_distinguish_repeated_transport_wall_time(self):
+    """Admit both occurrences of an authenticated worker's repeated hour.
+
+    A summer-cached offset appears in both frames. A re-signed duplicate
+    within the second occurrence must retain the original queue receipt.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestHeartbeatIngressFullPath().test_signed_epochs_distinguish_repeated_transport_wall_time()
+    """
+    from unittest.mock import patch
+    from naeural_core.main.net_mon import CAPACITY_OBSERVATION
+
+    # Bucharest's first and second 03:30 on October 25, 2026 share a wall string.
+    stamp = "2026-10-25 03:30:00.000000"
+    first_epoch, second_epoch = 1792888200., 1792891800.
+    harness = _FullPathHarness(8, auth_workers=1)
+    self.addCleanup(harness.close)
+    netmon = harness.netmon_harness.netmon
+    for sequence, sampled, received, expected in (
+      (1, first_epoch, 101., [first_epoch, 101.]),
+      (2, second_epoch, 201., [second_epoch, 201.]),
+      (3, second_epoch, 250., [second_epoch, 201.]),
+    ):
+      # Each signed envelope has a fresh hash but identical transport wall metadata.
+      raw, _, sender = harness.build_message(sequence)
+      wire = json.loads(raw)
+      body = json.loads(harness.log.decompress_text(wire[ct.HB.ENCODED_DATA]))
+      body.update({
+        CAPACITY_SAMPLED_AT: sampled, ct.HB.CURRENT_TIME: stamp, ct.PAYLOAD_DATA.EE_TIMESTAMP: stamp,
+        ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+3", ct.PAYLOAD_DATA.EE_TZ: "Europe/Bucharest",
+      })
+      wire[ct.HB.ENCODED_DATA] = harness.log.compress_text(json.dumps(body))
+      wire[ct.PAYLOAD_DATA.EE_TIMESTAMP] = stamp
+      harness.block_engines[0].sign(wire, add_data=True, use_digest=True)
+      harness.admitted_at[stamp] = time.perf_counter()
+      with patch("naeural_core.comm.message_buffer.time", return_value=received):
+        harness.deliver(json.dumps(wire))
+      self.assertEqual(harness.processor.process(harness.buffer.popleft()), "committed")
+      self.assertEqual(netmon.network_node_last_heartbeat(sender)[CAPACITY_OBSERVATION], expected)
 
   def test_capacity_receipt_tracks_verified_monotonic_sender_samples(self):
     from unittest.mock import patch

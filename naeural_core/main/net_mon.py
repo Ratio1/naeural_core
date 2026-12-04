@@ -19,7 +19,7 @@ from naeural_core import constants as ct
 from naeural_core.bc import DefaultBlockEngine, BCct
 
 from .epochs_manager import EpochsManager
-from naeural_core.comm.heartbeat_ingress import EXACT_MEMORY_AT
+from naeural_core.comm.heartbeat_ingress import CAPACITY_SAMPLED_AT, EXACT_MEMORY_AT
 
 # Receiver-owned fields. Only the watermark survives a process restart.
 CAPACITY_OBSERVATION = "DEPLOYMENT_CAPACITY_OBSERVATION"
@@ -32,7 +32,7 @@ def _capacity_sender_time(heartbeat):
   Parameters
   ----------
   heartbeat : dict
-    Decoded sender timestamp and timezone.
+    Decoded sender epoch or legacy timestamp and timezone.
 
   Returns
   -------
@@ -41,9 +41,14 @@ def _capacity_sender_time(heartbeat):
 
   Examples
   --------
-  >>> _capacity_sender_time({})
+  >>> _capacity_sender_time({CAPACITY_SAMPLED_AT: 1792891800.0})
+  1792891800.0
   """
   try:
+    if CAPACITY_SAMPLED_AT in heartbeat:
+      sampled = heartbeat[CAPACITY_SAMPLED_AT]  # The worker captures this epoch with CURRENT_TIME.
+      return float(sampled) if type(sampled) in (float, int) and math.isfinite(sampled) and sampled >= 0 else None
+    # Older workers send a wall timestamp and a timezone or an explicit numeric offset.
     wall = dt.fromisoformat(heartbeat[ct.HB.CURRENT_TIME])
     name = heartbeat.get(ct.PAYLOAD_DATA.EE_TZ)
     offset = str(heartbeat.get(ct.PAYLOAD_DATA.EE_TIMEZONE, "")).removeprefix("UTC").replace("--", "-")
@@ -73,6 +78,7 @@ HISTORY_HB_KEYS = (
   ct.HB.RECEIVED_TIME,
   ct.PAYLOAD_DATA.EE_TIMESTAMP,
   ct.PAYLOAD_DATA.EE_TIMEZONE,
+  CAPACITY_SAMPLED_AT,  # Distinguish authenticated frames with identical wall times in the recent window.
   ct.HB.CPU_USED,
   ct.HB.AVAILABLE_MEMORY,
   ct.HB.GPUS,
@@ -792,12 +798,20 @@ class NetworkMonitor(DecentrAIObject):
     local_owner_only : bool, optional
       Validate the decoded heartbeat as owner-only local data before mutating
       NetMon history. Malformed compressed local payloads are rejected safely.
+    exact_memory_at : int, optional
+      Verified observation of the worker's exact memory parser.
+    capacity_received_at : float, optional
+      Receiver epoch captured at queue admission for a verified direct heartbeat.
 
     Returns
     -------
     dict or None
       The decoded heartbeat view when the heartbeat is accepted and stored.
       None when it is rejected or dropped as a recent duplicate.
+
+    Examples
+    --------
+    >>> monitor.register_heartbeat("worker", heartbeat)  # doctest: +SKIP
     """
     has_encoded_data = ct.HB.ENCODED_DATA in data
     if local_owner_only:
@@ -829,6 +843,9 @@ class NetworkMonitor(DecentrAIObject):
 
     data.pop(CAPACITY_OBSERVATION, None)  # Discard wire values, including those from a compressed payload.
     data.pop(CAPACITY_WATERMARK, None)
+    sampled = _capacity_sender_time(data) if type(capacity_received_at) in (float, int) else None
+    if sampled is None:
+      data.pop(CAPACITY_SAMPLED_AT, None)  # Only valid authenticated epochs participate in duplicate detection.
 
     __eeid = data.get(ct.EE_ID, MISSING_ID)
     __addr_no_prefix = self.__remove_address_prefix(addr) 
@@ -845,23 +862,26 @@ class NetworkMonitor(DecentrAIObject):
       #endif
       hb_deque = self.__network_heartbeats[__addr_no_prefix]
       remote_ts = data.get(ct.PAYLOAD_DATA.EE_TIMESTAMP)
+      epoch = data.get(CAPACITY_SAMPLED_AT)  # Legacy frames retain wall-time duplicate detection.
       if remote_ts is not None:
         # Check a small recent window for duplicated MQTT QoS 1 deliveries.
         # Looking back 10 heartbeats is conservative safety and likely more than
         # strictly necessary, but it avoids maintaining extra dedup state.
         for prev_hb in islice(reversed(hb_deque), NETMON_DUPLICATE_TS_CHECK_LAST):
-          if prev_hb.get(ct.PAYLOAD_DATA.EE_TIMESTAMP) == remote_ts:
+          if prev_hb.get(ct.PAYLOAD_DATA.EE_TIMESTAMP) != remote_ts:
+            continue  # Different transport wall timestamps cannot be duplicates.
+          previous_epoch = prev_hb.get(CAPACITY_SAMPLED_AT)
+          # Only distinguish a wall-time collision when both authenticated epochs are available.
+          if epoch is None or previous_epoch is None or epoch == previous_epoch:
             return None
       # Store a detached snapshot. For normal compressed heartbeats this avoids
       # deep-copying the freshly decoded payload while still protecting against
       # caller-owned envelope objects being mutated elsewhere.
       hb_work = self.__build_hb_storage_snapshot(data, owned_keys=owned_keys)
       watermark = hb_deque[-1].get(CAPACITY_WATERMARK) if hb_deque else None
-      if type(capacity_received_at) in (float, int):
-        sampled = _capacity_sender_time(data)
-        if sampled is not None and (watermark is None or sampled > watermark):
-          hb_work[CAPACITY_OBSERVATION] = [sampled, capacity_received_at]  # Reordered frames cannot renew freshness.
-          watermark = sampled
+      if sampled is not None and (watermark is None or sampled > watermark):
+        hb_work[CAPACITY_OBSERVATION] = [sampled, capacity_received_at]  # Reordered frames cannot renew freshness.
+        watermark = sampled
       if watermark is not None:
         hb_work[CAPACITY_WATERMARK] = watermark  # Keep the fence even across unsigned or out-of-order diagnostics.
       if update_received_time:

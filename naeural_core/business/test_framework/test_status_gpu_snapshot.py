@@ -8,10 +8,13 @@ tests prove call count, selection and formatting, not live NVML/CUDA behavior.
 import unittest
 from collections import defaultdict, deque
 from copy import deepcopy
+from datetime import datetime
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from naeural_core import constants as ct
+from naeural_core.comm.heartbeat_ingress import CAPACITY_SAMPLED_AT
 from naeural_core.main.app_monitor import ApplicationMonitor
 from naeural_core.serving.serving_manager import ServingManager, SMConst
 
@@ -102,6 +105,37 @@ class StatusGpuSnapshotTests(unittest.TestCase):
         with patch.object(ct, "DEPLOYMENT_MEMORY_LIMITS", parser, create=True):
           status = self.monitor.get_status(full=False)
           self.assertEqual(type(status.get(EXACT_MEMORY_AT)) is int, callable(parser))
+
+  def test_capacity_epoch_and_legacy_wall_time_share_one_clock_read(self):
+    """Keep the same collection instant in both heartbeat representations.
+
+    The collection clock supplies microseconds to the legacy local time
+    string and the additive sender epoch in plain and compressed heartbeats.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> StatusGpuSnapshotTests().test_capacity_epoch_and_legacy_wall_time_share_one_clock_read()  # doctest: +SKIP
+    """
+    # Freeze the worker's collection clock and leave compression serialization visible.
+    collected = 1792891800.125
+    self.log.compress_text = lambda value: value
+    local = datetime.fromtimestamp(collected).strftime(ct.HB.TIMESTAMP_FORMAT)
+    with patch("naeural_core.main.app_monitor.time", return_value=collected):
+      for compressed in (True, False):
+        self.owner.cfg_compress_heartbeat = compressed
+        frame = self.monitor.get_status(full=False)
+        body = json.loads(frame[ct.HB.ENCODED_DATA]) if compressed else frame
+        # Both signed field representations must refer to the identical instant.
+        self.assertEqual(body[ct.HB.CURRENT_TIME], local)
+        self.assertEqual(body[CAPACITY_SAMPLED_AT], collected)
 
   def test_status_collects_once_and_preserves_snapshot_schema_and_units(self):
     """One observation supplies payload, configured GPU and performance history."""

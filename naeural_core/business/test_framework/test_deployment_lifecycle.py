@@ -1419,6 +1419,99 @@ class DeploymentLifecycleTest(unittest.TestCase):
     self.assertFalse(self.lifecycle.admit(previous, "oracle", True))
     self.assertTrue(self.lifecycle.records["operation|retire"]["instances"][0]["possibly_started"])
 
+  def stopped_placement_journal(self):
+    prior = config(revision=1)
+    prior["DEEPLOY_OPERATION"].update(operation_id="create", job_id=7)
+    prior["DEEPLOY_SPECS"] = dict(job_id=7, revision=1)
+    self.lifecycle.admit(prior, "oracle", True)
+    retirement = config("retire", "retire", 1)["DEEPLOY_OPERATION"]
+    retirement.update(operation_id="move", job_id=7, expected_previous_operation_id="create")
+    self.assertTrue(self.lifecycle.retire("app", prior, retirement, "oracle", True))
+    self.lifecycle._cleanup = lambda *args: True
+    for _ in range(3):
+      self.publish()
+    self.assertTrue(self.lifecycle.records["create|deploy"]["aborted"])
+    self.assertFalse(self.lifecycle.records["create|deploy"]["active"])
+    self.assertEqual(self.lifecycle.records["move|retire"]["status"], "stopped")
+    self.assertTrue(self.lifecycle.records["move|retire"]["active"])
+    return prior, dict(retirement, operation_id="delete")
+
+  def test_fresh_retirement_rechecks_the_exact_previously_stopped_placement(self):
+    _, deletion = self.stopped_placement_journal()
+    self.lifecycle = DeploymentLifecycle(self.path, "node")
+    self.assertTrue(self.lifecycle.retire("app", {}, deletion, "oracle", True))
+    cleaned = []
+    self.lifecycle._cleanup = lambda *args: cleaned.append(args) or False
+    self.publish()
+    self.assertEqual(self.lifecycle.records["delete|retire"]["status"], "stopping")
+    self.lifecycle._cleanup = lambda *args: cleaned.append(args) or True
+    self.publish()
+    self.assertTrue(cleaned)
+    row = self.lifecycle.records["delete|retire"]
+    self.assertEqual((row["status"], [(i["instance_id"], i["status"]) for i in row["instances"]]),
+                     ("stopped", [("worker", "stopped")]))
+    self.assertTrue(row["active"])
+    self.assertFalse(self.lifecycle.records["move|retire"]["active"])
+
+  def test_restarted_worker_recovers_an_already_rejected_retirement_with_new_confirmed_evidence(self):
+    _, deletion = self.stopped_placement_journal()
+    # Persist exactly the pre-upgrade worker state: an unlinked old successful retire and a newer rejected request.
+    self.lifecycle.records["move|retire"].pop("retired_operation_id", None)
+    candidate = {"NAME": "app", "PLUGINS": [], "DEEPLOY_OPERATION": deletion}
+    self.lifecycle.admit(candidate, "oracle", True, rejected=True)
+    self.publish()
+    old_sequence = self.lifecycle.records["delete|retire"]["sequence"]
+    self.lifecycle = DeploymentLifecycle(self.path, "node")
+    self.assertTrue(self.lifecycle.retire("app", {}, deletion, "oracle", True))
+    self.lifecycle._cleanup = lambda *args: True
+    for _ in range(3):
+      self.publish()
+    row = self.lifecycle.records["delete|retire"]
+    self.assertEqual((row["status"], [i["instance_id"] for i in row["instances"]]), ("stopped", ["worker"]))
+    self.assertNotIn("error", row)
+    self.assertGreater(row["sequence"], old_sequence)
+    self.assertTrue(self.lifecycle.records["create|deploy"]["aborted"])
+
+  def test_incomplete_or_unrelated_historical_retirement_cannot_authorize_shutdown(self):
+    prior, deletion = self.stopped_placement_journal()
+    clean_state = deepcopy(self.lifecycle.records)
+    checks = [
+      ({"status": "failed"}, {}, {}), ({"instances": []}, {}, {}), ({"job_id": 8}, {}, {}),
+      ({"revision": 0}, {}, {}), ({}, {"expected_previous_operation_id": "unrelated"}, {}),
+      ({}, {"revision": 3}, {}), ({}, {"job_id": 8}, {}),
+      ({}, {}, dict(prior, DEEPLOY_SPECS={"job_id": 8,"revision": 1})),
+    ]
+    for change, command, current in checks:
+      with self.subTest(change=change, command=command, current=bool(current)):
+        self.lifecycle.records = deepcopy(clean_state)
+        self.lifecycle.records["move|retire"].update(change)
+        for _ in range(2):
+          self.assertFalse(self.lifecycle.retire("app", current, dict(deletion, **command), "oracle", True))
+        self.assertTrue(self.lifecycle.records["move|retire"]["active"])
+        self.assertEqual(self.lifecycle.records["delete|retire"]["status"], "failed")
+
+  def test_legacy_repeated_retirement_requires_an_unambiguous_predecessor_and_current_name(self):
+    _, deletion = self.stopped_placement_journal()
+    self.lifecycle.records["move|retire"].pop("retired_operation_id", None)
+    clean = deepcopy(self.lifecycle.records)
+    for condition in ("missing-original", "ambiguous-original", "different-active-occupant", "partly-stopped"):
+      with self.subTest(condition=condition):
+        self.lifecycle.records = deepcopy(clean)
+        source = self.lifecycle.records["create|deploy"]
+        if condition == "missing-original":
+          del self.lifecycle.records["create|deploy"]
+        elif condition == "ambiguous-original":
+          self.lifecycle.records["other|deploy"] = dict(source, operation_id="other")
+        elif condition == "different-active-occupant":
+          self.lifecycle.records["other|deploy"] = dict(source, operation_id="other", revision=3, aborted=False, active=True)
+        else:
+          self.lifecycle.records["move|retire"]["instances"][0]["status"] = "stopping"
+        self.lifecycle._save()
+        self.lifecycle = DeploymentLifecycle(self.path, "node")
+        self.assertFalse(self.lifecycle.retire("app", {}, deletion, "oracle", True))
+        self.assertEqual(self.lifecycle.records["delete|retire"]["status"], "failed")
+        self.assertTrue(self.lifecycle.records["move|retire"]["active"])
+
   def test_retire_after_config_removal_still_reaps_journaled_workload(self):
     previous = config(revision=1)
     self.lifecycle.admit(previous, "oracle", True)

@@ -29,6 +29,17 @@ canonical configuration is already absent, any active matching journal record
 still supplies workload identities for cleanup; absence of a configuration alone
 cannot acknowledge a journaled workload as stopped.
 
+If the canonical configuration has already been removed, a completed retirement
+can still own the local journal entry for that name. For a fresh delete, the
+worker verifies the job, revision, original tracked deployment and complete
+stopped instance set. New retirement records retain the original deployment ID
+locally. An older journal must contain exactly one matching aborted, inactive
+deployment or restoration with the same instance identities. A worker with
+ambiguous or conflicting evidence keeps the request blocked. A matching worker
+performs cleanup again and signs a new report for the delete. A previously
+rejected request can recover with the same operation ID and a higher report
+sequence after this check.
+
 ### Same-host legacy worker inspection
 
 An authenticated current protocol oracle can inspect a named untracked job with

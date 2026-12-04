@@ -603,7 +603,7 @@ class DeploymentLifecycle:
     """Return the identity of one deployment or restoration attempt."""
     return operation["operation_id"] + "|" + operation["attempt"]
 
-  def admit(self, config, sender, validated, rejected=False, repair_evidence=None):
+  def admit(self, config, sender, validated, rejected=False, repair_evidence=None, *, retry_retirement=False):
     """Persist a command before configuration mutation or plugin construction.
 
     Parameters
@@ -618,6 +618,8 @@ class DeploymentLifecycle:
       Record a failed admission while retaining any previously active workload.
     repair_evidence : dict, optional
       Worker-verified evidence for a conditional retirement.
+    retry_retirement : bool, optional
+      Rebuild a rejected inactive retirement after its predecessor was revalidated.
 
     Returns
     -------
@@ -686,7 +688,10 @@ class DeploymentLifecycle:
         return False
       # Stage this attempt and affected active flags. Other journal entries keep their object identity.
       staged = self.records.copy()
-      if current is None:
+      # A rejected retirement owns no runtime. Rebuild its observations only after retire() revalidates the occupant.
+      if current is None or (retry_retirement and operation["action"] == "retire" and not rejected
+                             and not current.get("active") and (current.get("error") or {}).get("code") == "CONFIGURATION_REJECTED"):
+        previous_sequence = current["sequence"] if current is not None else 0
         other_active = any(record.get("active", False) and record["app_id"] == config["NAME"] for record in self.records.values())
         if operation["action"] in ("start", "retire") and not rejected:
           for record_key, record in self.records.items():
@@ -706,7 +711,7 @@ class DeploymentLifecycle:
           "operation_id": operation["operation_id"], "attempt": operation["attempt"],
           "revision": operation["revision"], "coordinator": sender,
           "node_addr": self.node_addr, "app_id": config["NAME"],
-          "status": "accepted", "instances": instances, "sequence": 0,
+          "status": "accepted", "instances": instances, "sequence": previous_sequence,
           "updated_at": time.time(), "aborted": False,
           "active": not rejected and (operation["action"] in ("start", "retire") or not other_active),
           "peers": list(dict.fromkeys(operation["peers"] + [sender])),
@@ -1137,6 +1142,42 @@ class DeploymentLifecycle:
     finally:
       self.lock.release()
 
+  def _matches_stopped_retirement(self, active, operation):
+    """Match the actual previous deployment behind a completed local retirement.
+
+    Parameters
+    ----------
+    active, operation : dict
+      The journal entry retaining the name and the new deployment-scoped retire command.
+
+    Returns
+    -------
+    bool
+      Whether the original deployment, revision, job and fully stopped instances are accounted for.
+
+    Examples
+    --------
+    >>> journal._matches_stopped_retirement(retired, deletion)  # doctest: +SKIP
+    True
+    """
+    expected = operation.get("expected_previous_operation_id")
+    if (not isinstance(expected, str) or not expected or operation.get("job_id") is None
+        or active.get("attempt") != "retire" or active.get("status") != "stopped" or not active.get("aborted")
+        or str(active.get("job_id")) != str(operation["job_id"]) or active.get("revision") != operation["revision"]):
+      return False
+    instances = active.get("instances") or []
+    if not instances or any(item.get("status") != "stopped" for item in instances):
+      return False
+    if "retired_operation_id" in active:
+      return active["retired_operation_id"] == expected  # This identity was saved when the worker retired that workload.
+    identities = {(item["signature"], item["instance_id"]) for item in instances}
+    # Old journals lack the link. Require exactly one possible tracked predecessor with the same complete placement.
+    candidates = [row for row in self.records.values() if row.get("attempt") in ("deploy", "restore")
+                  and row.get("app_id") == active["app_id"] and str(row.get("job_id")) == str(active["job_id"])
+                  and row.get("revision") == active["revision"] and row.get("aborted") and not row.get("active")
+                  and {(item["signature"], item["instance_id"]) for item in row.get("instances", [])} == identities]
+    return len(candidates) == 1 and candidates[0]["operation_id"] == expected
+
   def retire(self, name, current_config, operation, sender, validated, repair_evidence=None):
     """Bind a retirement to the exact prior revision before stopping anything.
 
@@ -1174,21 +1215,35 @@ class DeploymentLifecycle:
         bound["PLUGINS"] = []
         self.admit(bound, sender, validated, rejected=True)
         return False
-      if not current_config and self.key(operation) not in self.records:
-        # Configuration removal can precede workload shutdown. Recover its
-        # identities from the durable journal instead of acknowledging absence.
+      receipt = self.records.get(self.key(operation))
+      retry_rejected = (receipt is not None and not receipt.get("active")
+                        and (receipt.get("error") or {}).get("code") == "CONFIGURATION_REJECTED")
+      if not current_config and (receipt is None or retry_rejected):
+        # Config removal can precede physical shutdown. An earlier rejected request owns no workload either.
         active = next((record for record in self.records.values()
                        if record.get("active", False) and record["app_id"] == name), None)
         if active is not None:
-          if active["operation_id"] != operation.get("expected_previous_operation_id") or active["revision"] != operation["revision"]:
+          matches_occupant = (active["operation_id"] == operation.get("expected_previous_operation_id")
+                              and active["revision"] == operation["revision"]
+                              and (active.get("job_id") is None or str(active["job_id"]) == str(operation.get("job_id"))))
+          if not matches_occupant and (not self._matches_stopped_retirement(active, operation) or any(
+              other is not active and other.get("active") and other.get("app_id") == name for other in self.records.values())):
             self.admit(bound, sender, validated, rejected=True)
             return False
           previous = active
           bound["PLUGINS"] = [{"SIGNATURE": instance["signature"],
                                "INSTANCES": [{"INSTANCE_ID": instance["instance_id"]}]}
                               for instance in active["instances"]]
-      self.admit(bound, sender, validated, repair_evidence=repair_evidence)
+        elif retry_rejected:
+          return False  # An empty journal cannot turn a previous failed precondition into a successful shutdown.
+      self.admit(bound, sender, validated, repair_evidence=repair_evidence, retry_retirement=retry_rejected)
       if previous:
+        # Persist the original deployment identity even when a later delete revalidates a stopped retirement.
+        previous_id = operation.get("expected_previous_operation_id")
+        if previous.get("attempt") == "retire" and previous_id == previous["operation_id"]:
+          previous_id = previous.get("retired_operation_id")  # An exact journal-owner retry can itself refer to a retirement.
+        if previous_id is not None:
+          self.records[self.key(operation)]["retired_operation_id"] = previous_id
         previous_key = self.key(previous)
         prior_instances = {(item["signature"], item["instance_id"]): item
                            for item in self.records.get(previous_key, {}).get("instances", [])}
@@ -1715,6 +1770,7 @@ class DeploymentLifecycle:
       record.pop("ready_coordinator_confirmed", None)
       # Terminal checkpoints are private journal state as well.
       record.pop("terminal_report_digest", None)
+      record.pop("retired_operation_id", None)  # Only the local worker consumes this private precondition.
       for instance in record["instances"]:
         instance.pop("possibly_started", None)
         instance.pop("process_id", None)

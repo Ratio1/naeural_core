@@ -29,6 +29,17 @@ canonical configuration is already absent, any active matching journal record
 still supplies workload identities for cleanup; absence of a configuration alone
 cannot acknowledge a journaled workload as stopped.
 
+If the canonical configuration has already been removed, a completed retirement
+can still own the local journal entry for that name. For a fresh delete, the
+worker verifies the job, revision, original tracked deployment and complete
+stopped instance set. New retirement records retain the original deployment ID
+locally. An older journal must contain exactly one matching aborted, inactive
+deployment or restoration with the same instance identities. A worker with
+ambiguous or conflicting evidence keeps the request blocked. A matching worker
+performs cleanup again and signs a new report for the delete. A previously
+rejected request can recover with the same operation ID and a higher report
+sequence after this check.
+
 ### Same-host legacy worker inspection
 
 An authenticated current protocol oracle can inspect a named untracked job with
@@ -161,9 +172,11 @@ their confirmed ready snapshot until retirement or stop.
 The node replays the latest signed current field to an intended oracle that
 missed publication, came back online, or whose reported process uptime fell.
 The replay preserves the original sequence, timestamp and history slots.
-It waits for an acknowledgement from that specific oracle and makes up to
-three attempts per snapshot and oracle session. A new observation or a
-returning oracle starts a fresh retry budget.
+It waits for an acknowledgement from that specific oracle. After three attempts
+the worker retries an outstanding coordinator delivery every five minutes.
+Other recipients wait for a new observation or oracle session after three attempts.
+A targeted reply must echo the request ID or its current write stamp. An older
+receiver that echoes only the value cannot establish a fresh targeted receipt.
 The node accepts process uptime from direct heartbeats and fresh authorized
 network summaries. If an older summary omits uptime and the oracle restarts
 after acknowledging but before its disk flush, a restart that never appears
@@ -220,3 +233,17 @@ unversioned pipeline writes for the job across a worker restart. The journal
 orders new starts against same-job retirements even after the config file is
 removed. Historical per-node overlays are checked for local mounts. Instance
 commands still address the active tracked attempt.
+
+## Exact container memory limits
+
+An Edge runner that registers its integer Docker memory serializer includes
+`CAR_INT64_AT` in the existing signed heartbeat. The value is whole Unix seconds
+on the sender clock. It adds 26 bytes to compact JSON at ten-digit timestamps and
+uses the existing envelope signature. Both heartbeat formats carry the field.
+
+NetMon accepts the observation for the verified sending worker for 60 seconds.
+Unverified frames, missing observations, future timestamps and saved snapshots
+cannot establish support. A coordinator uses this check only when the older
+Docker serializer cannot represent an exact terabyte limit. It checks both the
+desired and restore target before retiring the current workload. An admitted
+start or restore keeps its signed value across heartbeat loss.

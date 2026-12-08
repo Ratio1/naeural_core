@@ -1,3 +1,5 @@
+from collections import Counter
+from math import isfinite
 
 # TODO: move all string to ratio1
 class NMonConst:
@@ -32,7 +34,7 @@ class _NetworkMonitorMixin:
     dct_eeid_lst_addrs = {}
     
     for addr in dct_addr_nodes:
-      eeid = self.netmon.network_node_eeid(addr=addr)
+      eeid = dct_addr_nodes[addr].get('eeid') or addr  # Reuse the identity from this complete row.
       if eeid not in dct_eeid_lst_addrs:
         dct_eeid_lst_addrs[eeid] = []
       dct_eeid_lst_addrs[eeid].append(dct_addr_nodes[addr])
@@ -45,70 +47,144 @@ class _NetworkMonitorMixin:
     return dct_eeid_nodes
   
   def _add_to_history(self):
+    """Track node liveness and append the available display rows.
+
+    The configured address or alias index controls the displayed rows. Liveness
+    observations remain associated with addresses even when aliases coincide.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple
+      Display rows and newly observed display identities.
+
+    Examples
+    --------
+    >>> rows, new_nodes = supervisor._add_to_history()  # doctest: +SKIP
     """
-    TODO: WARNING: The dict should NOT be indexed via the eeid but rather using the address
-      a bad actor could use a existing eeid to overwrite the data of another node
-        
-    """    
-    nodes = self.netmon.network_nodes_status()
+    unavailable = []  # Keep liveness monitoring independent of resource metadata.
+    nodes = self.netmon.network_nodes_status(unavailable=unavailable)
+    new_addresses = set()
+    for key, row in nodes.items():
+      addr = row['address']  # A display alias can identify multiple independently observed workers.
+      alias = row.get('eeid')
+      if not isinstance(alias, str) or not alias.strip():
+        row['eeid'] = key  # Use an address when an adapter cannot supply a usable display string.
+      if addr not in self.__active_nodes and row['last_seen_sec'] < self.cfg_supervisor_alert_time:
+        new_addresses.add(addr)  # Account for each peer before choosing the display row for its alias.
+    self.__active_nodes.update(new_addresses)
+    self.__history.append(nodes)  # Keep the full set of usable address rows for ranking and diagnostics.
+
+    processed_nodes = nodes if self.address_as_index else self._convert_dct_from_addr_to_eeid_index(nodes)
     new_nodes = []
-    new_nodes_addr = []
-    self.__history.append(nodes) 
-
-
-    if self.address_as_index:
-      processed_nodes = nodes
-    else:
-      processed_nodes = self._convert_dct_from_addr_to_eeid_index(nodes)
-    
-    current_nodes = list(processed_nodes.keys())
-
-    for node in current_nodes:
-      # node is either the eeid or the addr depending on the index setting
-      addr = processed_nodes[node]['address']
-      if addr not in self.__active_nodes:
-        if processed_nodes[node]['last_seen_sec'] < self.cfg_supervisor_alert_time:
-          eeid = self.netmon.network_node_eeid(addr=addr)
-          if self.cfg_log_info:
-            self.P("New node {} ({}):\n{}".format(addr, eeid, self.json.dumps(nodes[addr], indent=4)))
-          new_nodes.append(eeid)
-          new_nodes_addr.append(addr)
-        #endif
-      #endif
-    #endfor
-    self.__active_nodes.update(new_nodes_addr)
+    for row in processed_nodes.values():
+      if row['address'] in new_addresses:
+        new_nodes.append(row['eeid'])  # Display discoveries follow the same projection as the published rows.
+        if self.cfg_log_info:
+          self.P("New node {} ({}):\n{}".format(row['address'], row['eeid'], self.json.dumps(row, indent=4)))
+    for addr in unavailable:
+      # Start tracking even a newly observed peer whose optional telemetry has never produced a display row.
+      age = self._last_seen_for_alert(addr)
+      if age is not None and age < self.cfg_supervisor_alert_time:
+        self.__active_nodes.add(self.netmon._add_address_prefix(addr))
 
     return processed_nodes, new_nodes
   
   
+  def _last_seen_for_alert(self, addr):
+    """Read the elapsed time since a trusted observation of one peer.
+
+    A liveness reader failure leaves the existing alert state untouched.
+
+    Parameters
+    ----------
+    addr : str
+      Observed node address.
+
+    Returns
+    -------
+    float or None
+      Seconds since a valid observation, when available.
+
+    Examples
+    --------
+    >>> age = supervisor._last_seen_for_alert(addr)  # doctest: +SKIP
+    """
+    try:
+      age = self.netmon.network_node_last_seen(addr=addr, as_sec=True)
+      # NetMon's legacy elapsed-time API returns this sentinel when liveness is unknown.
+      return age if isfinite(age) and 0 <= age < 9999999999 else None
+    except Exception:
+      return None  # Continue evaluating other active peers.
+
+  def _node_alias_for_display(self, addr):
+    """Read the optional display alias of an observed address.
+
+    Offline alerts and diagnostic logs still identify a peer when its alias reader is unavailable.
+
+    Parameters
+    ----------
+    addr : str
+      Observed node address.
+
+    Returns
+    -------
+    str
+      Readable alias or the original address.
+
+    Examples
+    --------
+    >>> name = supervisor._node_alias_for_display(addr)  # doctest: +SKIP
+    """
+    try:
+      alias = self.netmon.network_node_eeid(addr=addr)
+      return alias if isinstance(alias, str) and alias.strip() else addr
+    except Exception:
+      return addr  # A display lookup cannot interrupt monitoring of other peers.
+
   def _supervisor_check(self):
-    is_alert, nodes = False, {}
+    """Report previously active peers whose last observation exceeded the alert threshold.
+
+    Optional diagnostics and resource data can be unavailable for an offline peer.
+    Simultaneous outages use addresses when display aliases would be ambiguous.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple
+      Whether an outage was observed and its per-node alert details.
+
+    Examples
+    --------
+    >>> alert, nodes = supervisor._supervisor_check()  # doctest: +SKIP
+    """
+    outages = {}  # Preserve one independent observation per address until all alert labels are known.
+    alias_counts = Counter()
     for addr in list(self.__active_nodes):
-      last_seen_ago = self.netmon.network_node_last_seen(addr=addr, as_sec=True)
+      last_seen_ago = self._last_seen_for_alert(addr)
+      if last_seen_ago is None:
+        continue  # Preserve earlier observations until a new liveness sample is available.
       if last_seen_ago > self.cfg_supervisor_alert_time:
+        eeid = self._node_alias_for_display(addr)  # The outage was established from the address's last observation.
+        try:
+          uptime_sec = self.netmon.network_node_uptime(addr=addr, as_str=True)
+        except Exception:
+          uptime_sec = None  # Resource and uptime readers cannot cancel an observed outage.
         if self.cfg_log_info:
-          hb = self.netmon.network_node_last_heartbeat(addr=addr)              
-          hb_t = hb.get(self.const.HB.CURRENT_TIME)
-          ts = hb[self.const.PAYLOAD_DATA.EE_TIMESTAMP]
-          tz = hb.get(self.const.PAYLOAD_DATA.EE_TIMEZONE)
-          dt_local = self.log.utc_to_local(ts, tz, fmt=self.const.HB.TIMESTAMP_FORMAT)
-          dt_now = self.datetime.now()
-          
-          elapsed = dt_now.timestamp() - dt_local.timestamp()
-          
-          eeid = self.netmon.network_node_eeid(addr=addr)
-          self.P("Found issue with {} ({}):\n\nLast seen: {}\nStatus: {}\nHB: {}\n\n".format(
-            addr, eeid, last_seen_ago, self.json.dumps(self.__history[-1][addr], indent=4),
-            self.json.dumps(dict(hb_t=hb_t, ts=ts, tz=tz, elapsed=elapsed),indent=4)
-          ))
-        #endif debug
-        uptime_sec = self.netmon.network_node_uptime(addr=addr, as_str=True)
-        is_alert = True
-        eeid = self.netmon.network_node_eeid(addr=addr)
-        nodes[eeid] = {
+          # The aggregate uses unprefixed keys and may omit an unusable node altogether.
+          status = self.__history[-1].get(self.bc.maybe_remove_prefix(addr)) if self.__history else None
+          self.P(f"Found issue with {addr} ({eeid}), last seen {last_seen_ago}s ago. Status: {status}")
+        alias_counts[eeid] += 1  # Only peers in this alert can make a shared display alias ambiguous.
+        outages[addr] = (eeid, {
             'last_seen_sec' : round(last_seen_ago, 1),
             'uptime_sec' : uptime_sec,
-        }
+        })
         self.__lost_nodes[addr] += 1
       else:
         if addr in self.__lost_nodes:
@@ -131,7 +207,13 @@ class _NetworkMonitorMixin:
       ))
       #endif
     #endfor clean lost nodes after a while
-    return is_alert, nodes    
+    nodes = {}
+    for addr in sorted(outages):  # Give payloads and operator messages a stable order.
+      alias, details = outages[addr]
+      # Reserve all alerted addresses so another peer's alias cannot overwrite or impersonate one.
+      key = addr if alias_counts[alias] > 1 or alias in outages else alias
+      nodes[key] = details
+    return bool(nodes), nodes
     
   
   def _get_rankings(self):

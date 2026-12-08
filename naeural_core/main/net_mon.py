@@ -8,16 +8,60 @@ import math
 import re
 import numpy as np
 
-from time import time, sleep
+from time import time, sleep, monotonic
 from copy import deepcopy
 from collections import deque, OrderedDict
 from itertools import islice
-from datetime import datetime as dt, timedelta
+from datetime import datetime as dt, timedelta, timezone
+from zoneinfo import ZoneInfo
 from naeural_core import DecentrAIObject
 from naeural_core import constants as ct
 from naeural_core.bc import DefaultBlockEngine, BCct
 
 from .epochs_manager import EpochsManager
+from naeural_core.comm.heartbeat_ingress import CAPACITY_SAMPLED_AT, EXACT_MEMORY_AT
+
+# Receiver-owned fields. Only the watermark survives a process restart.
+CAPACITY_OBSERVATION = "DEPLOYMENT_CAPACITY_OBSERVATION"
+CAPACITY_WATERMARK = "_DEPLOYMENT_CAPACITY_WATERMARK"
+
+
+def _capacity_sender_time(heartbeat):
+  """Read the worker clock for causal ordering within a signed capacity observation.
+
+  Parameters
+  ----------
+  heartbeat : dict
+    Decoded sender epoch or legacy timestamp and timezone.
+
+  Returns
+  -------
+  float or None
+    Seconds on the worker, or None for an incomplete or ambiguous observation.
+
+  Examples
+  --------
+  >>> _capacity_sender_time({CAPACITY_SAMPLED_AT: 1792891800.0})
+  1792891800.0
+  """
+  try:
+    if CAPACITY_SAMPLED_AT in heartbeat:
+      sampled = heartbeat[CAPACITY_SAMPLED_AT]  # The worker captures this epoch with CURRENT_TIME.
+      return float(sampled) if type(sampled) in (float, int) and math.isfinite(sampled) and sampled >= 0 else None
+    # Older workers send a wall timestamp and a timezone or an explicit numeric offset.
+    wall = dt.fromisoformat(heartbeat[ct.HB.CURRENT_TIME])
+    name = heartbeat.get(ct.PAYLOAD_DATA.EE_TZ)
+    offset = str(heartbeat.get(ct.PAYLOAD_DATA.EE_TIMEZONE, "")).removeprefix("UTC").replace("--", "-")
+    zone = ZoneInfo(name) if name else timezone(timedelta(hours=float(offset or "0")))
+    candidates = {wall.replace(tzinfo=zone, fold=f).timestamp() for f in (0, 1)}
+    if len(candidates) == 1 and (name or offset):
+      return candidates.pop()
+    # Resolve repeated autumn wall times only when the signed offset identifies the fold.
+    explicit = wall.replace(tzinfo=timezone(timedelta(hours=float(offset)))).timestamp()
+    return explicit if explicit in candidates else None
+  except (KeyError, ValueError, TypeError, OSError, OverflowError):
+    return None
+
 
 UNUSEFULL_HB_KEYS = [
   ct.HB.DEVICE_LOG,
@@ -34,6 +78,7 @@ HISTORY_HB_KEYS = (
   ct.HB.RECEIVED_TIME,
   ct.PAYLOAD_DATA.EE_TIMESTAMP,
   ct.PAYLOAD_DATA.EE_TIMEZONE,
+  CAPACITY_SAMPLED_AT,  # Distinguish authenticated frames with identical wall times in the recent window.
   ct.HB.CPU_USED,
   ct.HB.AVAILABLE_MEMORY,
   ct.HB.GPUS,
@@ -297,9 +342,14 @@ class NetworkMonitor(DecentrAIObject):
     self.node_name = node_name
     self.node_addr = node_addr
     self._environment_variables = environment_variables or {}
+    self.__next_status_error_log = 0  # Bound diagnostics across all failing status readers.
     self.__network_heartbeats = {}
+    self.__capacity_requests = {}  # Receiver-local, expiring requests for authentication in diagnostic-only mode.
     self.network_hashinfo = {}
     self.__network_summary_statuses = {}
+    # Cache immutable key derivations only while these nodes keep appearing in accepted reports.
+    self.__summary_keys = OrderedDict()
+    self.__summary_nodes_by_eth = {}
     # simple pipeline caching mechanism for live node monitoring
     self.__nodes_pipelines = {} 
     self.__registered_hb_pipelines = 0
@@ -480,6 +530,8 @@ class NetworkMonitor(DecentrAIObject):
             heartbeats = heartbeats[-1:]
           # also compacts files saved before HISTORY_HB_KEYS existed
           heartbeats[:-1] = [self.__compact_history_heartbeat(hb) for hb in heartbeats[:-1]]
+          heartbeats[-1].pop(CAPACITY_OBSERVATION, None)  # A saved measurement has no new receipt.
+          heartbeats[-1].pop(EXACT_MEMORY_AT, None)  # A saved snapshot cannot establish a parser after restart.
           for key_to_delete in UNUSEFULL_HB_KEYS:
             heartbeats[-1].pop(key_to_delete, None)
 
@@ -723,6 +775,8 @@ class NetworkMonitor(DecentrAIObject):
     update_received_time=True,
     local_timezone=None,
     local_owner_only=False,
+    exact_memory_at=None,
+    capacity_received_at=None,
   ):
     """
     Register a heartbeat in the local network monitor cache.
@@ -744,12 +798,20 @@ class NetworkMonitor(DecentrAIObject):
     local_owner_only : bool, optional
       Validate the decoded heartbeat as owner-only local data before mutating
       NetMon history. Malformed compressed local payloads are rejected safely.
+    exact_memory_at : int, optional
+      Verified observation of the worker's exact memory parser.
+    capacity_received_at : float, optional
+      Receiver epoch captured at queue admission for a verified direct heartbeat.
 
     Returns
     -------
     dict or None
       The decoded heartbeat view when the heartbeat is accepted and stored.
       None when it is rejected or dropped as a recent duplicate.
+
+    Examples
+    --------
+    >>> monitor.register_heartbeat("worker", heartbeat)  # doctest: +SKIP
     """
     has_encoded_data = ct.HB.ENCODED_DATA in data
     if local_owner_only:
@@ -771,6 +833,20 @@ class NetworkMonitor(DecentrAIObject):
       data.setdefault(ct.PAYLOAD_DATA.EE_TIMESTAMP, data.get(ct.HB.CURRENT_TIME))
       data.setdefault(ct.PAYLOAD_DATA.EE_TIMEZONE, local_timezone)
 
+    # Only live ingress can attach an authenticated remote observation. A replay or a summary cannot restore one.
+    if local_owner_only and callable(getattr(ct, "DEPLOYMENT_MEMORY_LIMITS", None)):
+      exact_memory_at = data.get(EXACT_MEMORY_AT)  # The local heartbeat was built by this process.
+    if type(exact_memory_at) is int:
+      data[EXACT_MEMORY_AT] = exact_memory_at
+    else:
+      data.pop(EXACT_MEMORY_AT, None)  # Remove legacy, unverified and persisted values after decoding.
+
+    data.pop(CAPACITY_OBSERVATION, None)  # Discard wire values, including those from a compressed payload.
+    data.pop(CAPACITY_WATERMARK, None)
+    sampled = _capacity_sender_time(data) if type(capacity_received_at) in (float, int) else None
+    if sampled is None:
+      data.pop(CAPACITY_SAMPLED_AT, None)  # Only valid authenticated epochs participate in duplicate detection.
+
     __eeid = data.get(ct.EE_ID, MISSING_ID)
     __addr_no_prefix = self.__remove_address_prefix(addr) 
     
@@ -785,18 +861,30 @@ class NetworkMonitor(DecentrAIObject):
         self.__network_heartbeats[__addr_no_prefix] = deque(maxlen=self.HB_HISTORY)
       #endif
       hb_deque = self.__network_heartbeats[__addr_no_prefix]
+      watermark = hb_deque[-1].get(CAPACITY_WATERMARK) if hb_deque else None  # Carry the last verified worker time.
+      newer_capacity = sampled is not None and (watermark is None or sampled > watermark)
       remote_ts = data.get(ct.PAYLOAD_DATA.EE_TIMESTAMP)
+      epoch = data.get(CAPACITY_SAMPLED_AT)  # Legacy frames retain wall-time duplicate detection.
       if remote_ts is not None:
         # Check a small recent window for duplicated MQTT QoS 1 deliveries.
         # Looking back 10 heartbeats is conservative safety and likely more than
         # strictly necessary, but it avoids maintaining extra dedup state.
         for prev_hb in islice(reversed(hb_deque), NETMON_DUPLICATE_TS_CHECK_LAST):
-          if prev_hb.get(ct.PAYLOAD_DATA.EE_TIMESTAMP) == remote_ts:
+          if prev_hb.get(ct.PAYLOAD_DATA.EE_TIMESTAMP) != remote_ts:
+            continue  # Different transport wall timestamps cannot be duplicates.
+          previous_epoch = prev_hb.get(CAPACITY_SAMPLED_AT)
+          # A legacy or diagnostic entry may lack an epoch. Admit only newer verified epochs across a collision.
+          if epoch is None or not newer_capacity or epoch == previous_epoch:
             return None
       # Store a detached snapshot. For normal compressed heartbeats this avoids
       # deep-copying the freshly decoded payload while still protecting against
       # caller-owned envelope objects being mutated elsewhere.
       hb_work = self.__build_hb_storage_snapshot(data, owned_keys=owned_keys)
+      if newer_capacity:
+        hb_work[CAPACITY_OBSERVATION] = [sampled, capacity_received_at]  # Reordered frames cannot renew freshness.
+        watermark = sampled
+      if watermark is not None:
+        hb_work[CAPACITY_WATERMARK] = watermark  # Keep the fence even across unsigned or out-of-order diagnostics.
       if update_received_time:
         # save the timestamp when received the heartbeat,
         # helpful to know when computing the availability score
@@ -1490,8 +1578,76 @@ class NetworkMonitor(DecentrAIObject):
       return self.__registered_hb_pipelines, self.__registered_direct_pipelines
 
 
-    def register_heartbeat(self, addr, data):
-      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True)
+    def network_node_supports_exact_container_memory(self, addr):
+      """Check a recent authenticated observation of the worker's integer Docker memory parser.
+
+      Parameters
+      ----------
+      addr : str
+        Direct worker address.
+
+      Returns
+      -------
+      bool
+        Whether its latest heartbeat confirms the exact parser within one minute.
+
+      Examples
+      --------
+      >>> monitor.network_node_supports_exact_container_memory("worker")  # doctest: +SKIP
+      False
+      """
+      heartbeat = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True)  # Direct history only.
+      observed = heartbeat.get(EXACT_MEMORY_AT)
+      return type(observed) is int and 0 <= time() - observed <= 60  # Reject both delayed and future frames.
+
+    def request_capacity_observation(self, addr):
+      """Request signed observations for one worker during a local control operation.
+
+      Parameters
+      ----------
+      addr : str
+        Direct worker identity in the deployment plan.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> monitor.request_capacity_observation("worker")  # doctest: +SKIP
+      """
+      now = monotonic()
+      key = self.__remove_address_prefix(addr)
+      if self.__capacity_requests.get(key, 0) > now + 30:
+        return  # Repeated coordinator polls renew the interest at most twice a minute.
+      with self.log.managed_lock_resource(NETMON_MUTEX):
+        self.__capacity_requests = {k: end for k, end in self.__capacity_requests.items() if end > now}
+        self.__capacity_requests[key] = now + 60
+
+    def capacity_observation_requested(self, addr):
+      """Check whether this sender currently needs signature verification for capacity.
+
+      Parameters
+      ----------
+      addr : str
+        Sender named by the heartbeat envelope.
+
+      Returns
+      -------
+      bool
+        Whether a local operation still needs signed evidence from this worker.
+
+      Examples
+      --------
+      >>> monitor.capacity_observation_requested(None)  # doctest: +SKIP
+      False
+      """
+      return (isinstance(addr, str) and self.__capacity_requests.get(self.__remove_address_prefix(addr), 0)
+              > monotonic())
+
+    def register_heartbeat(self, addr, data, exact_memory_at=None, capacity_received_at=None):
+      epoch_data = self.__register_heartbeat(addr, data, update_received_time=True, exact_memory_at=exact_memory_at,
+                                             capacity_received_at=capacity_received_at)
       if epoch_data is not None:
         # Epochs must observe the same decoded heartbeat view that netmon stores;
         # the compressed MQTT envelope may not carry every canonical HB field.
@@ -1560,7 +1716,17 @@ class NetworkMonitor(DecentrAIObject):
       if not reporter_no_prefix:
         return 0
       registered = 0
+      # Use monotonic arrival order for inexpensive incremental eviction, including replayed packets.
+      ttl = self.network_summary_ttl_seconds
       with self.log.managed_lock_resource(NETMON_MUTEX):
+        arrival = monotonic()
+        while self.__summary_keys:
+          oldest_key, (old_eth, last_arrival) = next(iter(self.__summary_keys.items()))
+          if arrival - last_arrival <= ttl:
+            break
+          self.__summary_keys.popitem(last=False)
+          if old_eth is not None:
+            self.__summary_nodes_by_eth.pop(old_eth, None)
         for _, node_info in current_network.items():
           if not isinstance(node_info, dict):
             continue
@@ -1572,6 +1738,20 @@ class NetworkMonitor(DecentrAIObject):
             continue
           node_snapshot = deepcopy(node_info)
           node_snapshot[ct.PAYLOAD_DATA.NETMON_ADDRESS] = self._add_address_prefix(node_no_prefix)
+          # The SDK encodes a compressed 33-byte public key as 44 URL-safe characters.
+          # Reject alternate text encodings before caching the registry identity.
+          if re.fullmatch(r"[A-Za-z0-9_-]{44}", node_no_prefix):
+            if node_no_prefix in self.__summary_keys:
+              eth_addr, _ = self.__summary_keys.pop(node_no_prefix)
+            else:
+              try:
+                eth_addr = self.node_address_to_eth_address(node_snapshot[ct.PAYLOAD_DATA.NETMON_ADDRESS]).lower()
+              except (ValueError, TypeError, AttributeError):
+                # An invalid point affects only this row and is cached for repeated reports.
+                eth_addr = None
+            self.__summary_keys[node_no_prefix] = (eth_addr, arrival)
+            if eth_addr is not None:
+              self.__summary_nodes_by_eth[eth_addr] = node_no_prefix
           if node_no_prefix not in self.__network_summary_statuses:
             self.__network_summary_statuses[node_no_prefix] = {}
           self.__network_summary_statuses[node_no_prefix][reporter_no_prefix] = {
@@ -1582,6 +1762,47 @@ class NetworkMonitor(DecentrAIObject):
           }
           registered += 1
       return registered
+
+    def resolve_summary_oracles(self, registered, dt_now=None):
+      """Resolve registry identities from fresh, authorized NetMon reports.
+
+      The reverse index selects only requested keys. Summary evidence never enters epoch history.
+
+      Parameters
+      ----------
+      registered : iterable of str
+        Ethereum addresses returned by the protocol oracle registry.
+      dt_now : datetime, optional
+        Wall clock used for the existing summary freshness checks.
+
+      Returns
+      -------
+      list of str
+        Canonical internal addresses with a fresh reporter and node observation, in registry order.
+
+      Examples
+      --------
+      >>> monitor.resolve_summary_oracles([])
+      []
+      """
+      if not self.network_summary_status_enabled:
+        return []
+      dt_now = dt_now or dt.now()
+      # Resolve under the same lock as report registration, then reuse NetMon's per-node freshness selection.
+      with self.log.managed_lock_resource(NETMON_MUTEX):
+        candidates = [self.__summary_nodes_by_eth.get(eth.lower()) for eth in registered]
+      resolved = []
+      for addr in candidates:
+        if addr is None:
+          continue
+        entry = self.__network_node_summary_entry(addr, dt_now=dt_now)
+        if entry is None or not isinstance(entry["node"].get(ct.PAYLOAD_DATA.NETMON_STATUS_KEY), str):
+          continue
+        age = self.__network_summary_effective_age_seconds(entry, dt_now=dt_now)
+        if age is not None and age <= self.network_summary_ttl_seconds:
+          # Use only the derived identity. Display aliases do not belong in the command authorization file.
+          resolved.append(self._add_address_prefix(addr))
+      return resolved
 
     def __network_has_direct_node(self, addr):
       addr = self.__remove_address_prefix(addr)
@@ -1881,16 +2102,59 @@ class NetworkMonitor(DecentrAIObject):
           status[key] = _safe_float(status.get(key), default=numeric_defaults.get(key))
       return status
         
-    def network_nodes_status(self):
+    def _report_node_status_error(self, addr, exc):
+      """Report one failed status reader per minute.
+
+      The address and exception class identify the reader without logging heartbeat contents.
+
+      Parameters
+      ----------
+      addr : str
+        Node whose telemetry could not be read.
+      exc : Exception
+        Failure reported by the reader.
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> monitor._report_node_status_error(addr, ValueError())  # doctest: +SKIP
       """
-      Return a dict with the status of all the nodes. Each key is the address without the prefix
+      now = monotonic()  # A wall-clock correction must not reset the logging interval.
+      if now >= self.__next_status_error_log:
+        self.__next_status_error_log = now + 60
+        self.P(f"Unavailable node status for {addr} ({type(exc).__name__})", color='y')
+
+    def network_nodes_status(self, unavailable=None):
+      """Collect complete status rows from the current node list.
+
+      A failed telemetry reader omits only its node from this pass.
+
+      Parameters
+      ----------
+      unavailable : list, optional
+        Receive the addresses omitted so a supervisor can evaluate liveness independently.
+
+      Returns
+      -------
+      dict
+        Complete usable rows keyed by node address without its prefix.
+
+      Examples
+      --------
+      >>> rows = monitor.network_nodes_status()  # doctest: +SKIP
       """
-      dct_results = {}
-      nodes = self.__network_nodes_list()
-      for addr in nodes:
-        dct_res = self.network_node_status(addr=addr)
-        dct_results[addr] = dct_res
-      return dct_results
+      rows = {}
+      for addr in self.__network_nodes_list():
+        try:
+          rows[addr] = self.network_node_status(addr=addr)  # Only a complete row can advertise capacity.
+        except Exception as exc:
+          if unavailable is not None:
+            unavailable.append(addr)  # The omitted address carries no resource or placement evidence.
+          self._report_node_status_error(addr, exc)  # Leave the node eligible for the next refresh.
+      return rows
 
     def network_known_nodes(self):
       """
@@ -2670,7 +2934,9 @@ class NetworkMonitor(DecentrAIObject):
           for addr in current_heartbeats:
             for data in current_heartbeats[addr]:
               # TODO: replace register_heartbeat with something simpler
-              self.__register_heartbeat(addr, data, update_received_time=False)
+              observation = data.get(CAPACITY_OBSERVATION)  # Only reinsert the original receipt of a live frame.
+              self.__register_heartbeat(addr, data, update_received_time=False, exact_memory_at=data.get(EXACT_MEMORY_AT),
+                                        capacity_received_at=observation[1] if observation else None)
           # unlock the NETMON_MUTEX
           # end for
           result = True
@@ -3306,9 +3572,7 @@ class NetworkMonitor(DecentrAIObject):
         if summary_status is not None:
           return summary_status
 
-      node_initial_last_timestamp, node_final_last_timestamp = None, None
       try:
-        node_initial_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
         eeid = self.network_node_eeid(addr)
         avail_disk = self.__network_node_last_available_disk(addr=addr, norm=False)
         avail_disk_prc = round(self.__network_node_last_available_disk(addr=addr, norm=True),3)
@@ -3470,14 +3734,8 @@ class NetworkMonitor(DecentrAIObject):
           #end comms
           tags=self.get_network_node_tags(addr),
         )
-        node_final_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
-      except Exception as e:
-        try:
-          node_final_last_timestamp = self.__network_node_last_heartbeat(addr=addr, return_empty_dict=True).get(ct.HB.CURRENT_TIME)
-        except Exception as e2:
-          pass
-        debug_ts_str = f"initial_ts: {node_initial_last_timestamp}, final_ts: {node_final_last_timestamp}"
-        self.P(f"Error in network_node_status for '{eeid}' <{addr}>[{debug_ts_str}]: {e}", color='r')
+      except Exception as exc:
+        self._report_node_status_error(addr, exc)  # Direct callers still receive the original reader exception.
         raise
       return dct_result    
     

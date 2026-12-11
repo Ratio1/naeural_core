@@ -2,10 +2,32 @@ import os
 
 from naeural_core import constants as ct
 from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, STATELESS_REPLACEMENT_START
+from naeural_core.business.deployment_lifecycle import STATELESS_ABORT_QUERY
+from naeural_core.business.deployment_evidence import verify_predecessor, verify_terminal_abort
 
 class ConfigCommandHandlers:
   
   def update_config_stream(self, delta_config_stream, initiator_id, session_id, verbose=1):
+    """Apply a pipeline command with the tracked deployment preconditions.
+
+    Parameters
+    ----------
+    delta_config_stream : dict
+      Pipeline payload with transport authentication metadata.
+    initiator_id, session_id : str or None
+      Initiator and session identifiers from the transport.
+    verbose : int, optional
+      Emit the usual config success log when positive.
+
+    Returns
+    -------
+    None
+      Applies only admitted config changes or publishes matching lifecycle evidence.
+
+    Examples
+    --------
+    >>> manager.update_config_stream(payload, initiator, session)  # doctest: +SKIP
+    """
     stream_name = delta_config_stream[ct.CONFIG_STREAM.NAME]
     validated_command = delta_config_stream.get(ct.COMMS.COMM_RECV_MESSAGE.K_VALIDATED, False)
     # we pop the sender address and we will use it for initiator and/or modified-by
@@ -46,31 +68,64 @@ class ConfigCommandHandlers:
     operation = delta_config_stream.get(OPERATION_KEY)
     lifecycle = self.shmem[SERVICE_KEY]
     replace_stopped_attempt = False  # Repair rollback may find the failed attempt's file after a restart.
+    if operation is not None and not isinstance(operation, dict):
+      return  # A malformed tracked command must never enter the legacy config merge.
     if operation is None and not lifecycle.allows_untracked_update(delta_config_stream, self.dct_config_streams.get(stream_name, {})):
       # Dotted fields and updates without PLUGINS can still override a repaired stream.
       self.P(f"Ignored a legacy UPDATE_CONFIG for repaired Deeploy pipeline {stream_name!r}.", color="y")
       return
     replacement_start = operation is not None and operation.get("action") == STATELESS_REPLACEMENT_START
-    if replacement_start:
+    abort_query = operation is not None and operation.get("action") == STATELESS_ABORT_QUERY
+    if replacement_start or abort_query:
       if not validated_command or operation.get("coordinator") != sender_addr:
-        self.P("Refused a stateless replacement from an unauthenticated coordinator.", color="y")
+        self.P("Refused a stateless lifecycle command from an unauthenticated coordinator.", color="y")
         return
       try:
         sender_eth = self.owner.bc.node_address_to_eth_address(sender_addr).lower()
         registered = {address.lower() for address in self.owner.bc.get_eth_oracles()}
       except Exception:
         # A registry read failure leaves the previous config intact and can be retried by the coordinator.
-        self.P("Stateless replacement coordinator authorization is unavailable.", color="y")
+        self.P("Stateless lifecycle coordinator authorization is unavailable.", color="y")
         return
       if sender_eth not in registered:
-        self.P("Refused a stateless replacement from an unregistered coordinator.", color="y")
+        self.P("Refused a stateless lifecycle command from an unregistered coordinator.", color="y")
         return
+    if abort_query:
+      try:
+        # Authenticate the original, unchanged dispatch outside admission. A query never passes through config update.
+        stopping_since = verify_terminal_abort(self.owner.blockchain_manager, operation, stream_name, sender_addr, lifecycle.node_addr)
+      except Exception:
+        return  # Malformed or unverifiable historical records cannot attest local shutdown.
+      if stopping_since is not None:
+        with lifecycle.lock:
+          lifecycle.recover_stateless_abort(stream_name, operation, sender_addr,
+                                            self.dct_config_streams.get(stream_name, {}), self.owner._business_manager, stopping_since)
+      return
+    if replacement_start:
+      with lifecycle.lock:
+        legacy = lifecycle.legacy_replacement_row(stream_name)  # Bind external verification to this local identity.
+      predecessor = None
+      if legacy is not None and operation.get("predecessor") is not None:
+        try:
+          components = verify_predecessor(self.owner.blockchain_manager, operation["predecessor"],
+                                          delta_config_stream, legacy, lifecycle.node_addr)
+          if components:
+            predecessor = (legacy, components)
+        except Exception:
+          # An unavailable archive read or invalid proof must leave the previous workload untouched.
+          self.P(f"Could not verify historical predecessor evidence for {stream_name!r}.", color="y")
+          return
       try:
         with lifecycle.lock:
-          if not lifecycle.can_replace_stateless_worker(delta_config_stream, self.dct_config_streams.get(stream_name, {})):
+          current = self.dct_config_streams.get(stream_name, {})
+          if not lifecycle.can_replace_stateless_worker(delta_config_stream, current, predecessor):
+            if legacy is not None:
+              self.P(f"Refused stateless replacement for {stream_name!r} because its legacy job binding could not be established.", color="y")
+              return
             self.P(f"Refused stateless replacement for {stream_name!r} because of its local deployment state.", color="y")
             return
-          if not lifecycle.admit(delta_config_stream, sender_addr, validated_command):
+          predecessor_key = lifecycle.key(legacy) if predecessor is not None else None
+          if not lifecycle.admit(delta_config_stream, sender_addr, validated_command, predecessor_key=predecessor_key):
             self.P(f"Refused stateless replacement for {stream_name!r} at lifecycle admission.", color="y")
             return
       except (ValueError, TypeError, KeyError, AttributeError):
@@ -78,6 +133,7 @@ class ConfigCommandHandlers:
         self.P(f"Refused invalid stateless replacement configuration for {stream_name!r}.", color="y")
         return
       operation = dict(operation, action="start")  # Reuse the existing supervised plugin restart and reports.
+      operation.pop("predecessor", None)  # Historical evidence is command-only and must not enter the saved config.
       delta_config_stream[OPERATION_KEY] = operation
     elif operation is not None:
       if operation.get("action") == "check_volume_capacity_v1":
@@ -124,18 +180,23 @@ class ConfigCommandHandlers:
               or not lifecycle.stopped(occupant)):
             return
           replace_stopped_attempt = True
+      if operation.get("action") == "stop":
+        try:
+          with lifecycle.lock:
+            current = self.dct_config_streams.get(stream_name, {})
+            if lifecycle.admit_stop(delta_config_stream, sender_addr, validated_command, current, self.owner._business_manager):
+              current_operation = current.get(OPERATION_KEY)
+              # Keep admission through config removal. A delayed STOP cannot remove another attempt.
+              if current_operation and lifecycle.key(current_operation) == lifecycle.key(operation):
+                self.delete_config_stream(stream_name, initiator_id, session_id, verbose=verbose)
+        except (ValueError, TypeError, KeyError, AttributeError):
+          self.P(f"Refused invalid deployment stop for {stream_name!r}.", color="y")
+        return
       if not lifecycle.admit(delta_config_stream, sender_addr, validated_command):
         return
       if operation["action"] == "start_repaired_worker_v1":
         operation = dict(operation, action="start")  # Runtime, restart and later tracked updates use the usual contract.
         delta_config_stream[OPERATION_KEY] = operation
-      if operation["action"] == "stop":
-        # A delayed stop cannot remove another deployment or its restoration.
-        current = self.dct_config_streams.get(stream_name, {})
-        current_operation = current.get(OPERATION_KEY)
-        if current_operation and lifecycle.key(current_operation) == lifecycle.key(operation):
-          self.delete_config_stream(stream_name, initiator_id, session_id, verbose=verbose)
-        return
 
     is_duplicate = self._check_duplicate_last(
       payload=delta_config_stream,
@@ -215,8 +276,12 @@ class ConfigCommandHandlers:
 
     if config_stream is not None:
       stream_name = config_stream[ct.CONFIG_STREAM.NAME]
-      self._save_stream_config(config_stream)
-      self.dct_config_streams[stream_name] = config_stream
+      with lifecycle.lock:
+        # A STOP that won after journal admission also fences the pending configuration write.
+        if operation is not None and not lifecycle.allowed(config_stream):
+          return
+        self._save_stream_config(config_stream)
+        self.dct_config_streams[stream_name] = config_stream
       
       str_new = "new" if is_new else "existing"
       msg = "Successfully updated {} configuration for pipeline '{}' initiated by '{}'".format(str_new, stream_name, initiator_id)

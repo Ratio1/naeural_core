@@ -17,6 +17,26 @@ when its configuration revision is older.
 attempt configuration. A delayed start of that attempt is rejected after restart.
 It never removes another operation or restoration attempt by pipeline name alone.
 
+An authenticated, job-scoped deploy STOP can win admission before that attempt
+has a journal row, a canonical config or a runtime binding. The worker persists
+the abort and signs `status="stopped"`, `instances=[]` and
+`stop_disposition="never_started"`. A restart before publication retains the
+fence and resumes delivery. This receipt satisfies cleanup for the named failed
+deploy attempt. A workload that could have started requires its own stop evidence,
+and prior-placement retirement requires separate confirmation.
+
+`action=query_stateless_abort_v1`, `attempt=deploy` accepts the normal exact
+operation scope with `node_addr` and `terminal_operation`. The latter contains
+the unchanged signed terminal failed stateless snapshot from the original
+coordinator. The worker verifies the sender, network, planned components and
+persisted dispatch intent. A successful old v1 START always journaled the v1
+marker and nonempty instances before changing config. The query checks for the
+exact inactive, empty historical abort at sequence zero with its first journal
+write at or after the signed start of STOP dispatch. An ambiguous time or a
+local config, runtime, observation, repair or retirement binding leaves the
+attempt unconfirmed. The query updates only that existing abort receipt and
+reuses the signed publisher. Older workers reject the query action.
+
 Before an update, `action: retire`, `attempt: retire` binds the old placement to
 `revision` and `expected_previous_operation_id` (null for an untracked revision
 zero). Current canonical `DEEPLOY_SPECS.job_id`, `revision` (default zero), and
@@ -233,6 +253,27 @@ unversioned pipeline writes for the job across a worker restart. The journal
 orders new starts against same-job retirements even after the config file is
 removed. Historical per-node overlays are checked for local mounts. Instance
 commands still address the active tracked attempt.
+
+An active journal row with a blank job ID needs historical evidence before
+replacement. The start can carry `DEEPLOY_OPERATION.predecessor` with `pointer`
+and `operation`, the unchanged signed publication pointer and completed
+successful operation, and `node_addr`, the exact historical plan slot. Both
+signatures must match the coordinator already stored in the old journal row.
+The worker checks the network, job, owner, app, predecessor operation and
+revision, and the per-worker component set. It matches that set to both the
+journal and the new requested config. The original Core writer stored the
+receiving node key and preserves it when loading the journal after rekeying.
+The old key must identify the signed historical slot.
+
+For a different current key, optional `relink` metadata supplies `tx_hash` and
+`publication_block` as locators. The worker independently verifies the historical
+license at the block containing the signed publication time, the canonical
+finalized ND transaction's exact ordered same-license unlink and link, and the
+currently registered worker and paid slot. Missing archive history, split
+transactions, conflicting local state and incomplete proof leave admission
+blocked. The worker performs the remote checks outside admission, rechecks
+local state, and syncs the recovered job ID and new admission in a single
+journal write. The evidence itself is command-only.
 
 ## Exact container memory limits
 

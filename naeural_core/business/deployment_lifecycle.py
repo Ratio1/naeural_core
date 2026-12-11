@@ -20,6 +20,8 @@ from copy import deepcopy
 OPERATION_KEY = "DEEPLOY_OPERATION"
 SERVICE_KEY = "deeploy_lifecycle"
 STATELESS_REPLACEMENT_START = "start_stateless_replacement_v1"
+STATELESS_ABORT_QUERY = "query_stateless_abort_v1"
+NEVER_STARTED = "never_started"
 OBSERVATION_HKEY = "DEEPLOY_NODE_OPERATIONS"
 # The coordinator issues 110-second challenges. Allow a worker's clock to lag by up to 70 seconds.
 REPAIR_MAX_FUTURE_SECONDS = 180
@@ -603,7 +605,8 @@ class DeploymentLifecycle:
     """Return the identity of one deployment or restoration attempt."""
     return operation["operation_id"] + "|" + operation["attempt"]
 
-  def admit(self, config, sender, validated, rejected=False, repair_evidence=None, *, retry_retirement=False):
+  def admit(self, config, sender, validated, rejected=False, repair_evidence=None, *, retry_retirement=False,
+            unseen_abort=False, predecessor_key=None):
     """Persist a command before configuration mutation or plugin construction.
 
     Parameters
@@ -620,11 +623,20 @@ class DeploymentLifecycle:
       Worker-verified evidence for a conditional retirement.
     retry_retirement : bool, optional
       Rebuild a rejected inactive retirement after its predecessor was revalidated.
+    unseen_abort : bool, optional
+      The scoped stop handler checked the absence of local config and runtime bindings under the lock.
+    predecessor_key : str, optional
+      A blank legacy row whose signed predecessor and current local state have been matched under the lock.
 
     Returns
     -------
     bool
         Whether the command may be applied. Aborted starts return False.
+
+    Examples
+    --------
+    >>> lifecycle.admit(config, authenticated_sender, True)  # doctest: +SKIP
+    True
     """
     operation = config[OPERATION_KEY]
     if not isinstance(operation, dict):
@@ -658,7 +670,8 @@ class DeploymentLifecycle:
         deploy = self.records.get(operation["operation_id"] + "|deploy") or {}
         if not (operation["attempt"] == "restore" and deploy.get("revision", 0) > replacement_floor
                 and deploy.get("coordinator") == sender and deploy.get("app_id") == config["NAME"]
-                and str(deploy.get("job_id")) == identity[1] and deploy.get("aborted") and deploy.get("status") == "stopped"):
+                and str(deploy.get("job_id")) == identity[1] and deploy.get("aborted") and deploy.get("status") == "stopped"
+                and (deploy.get("instances") or deploy.get("stop_disposition") == NEVER_STARTED)):
           return False  # A delayed start or restore from before replacement cannot revive a displaced revision.
       if replacement_start:
         if (operation["attempt"] != "deploy" or type(operation.get("job_id")) is not int
@@ -684,6 +697,9 @@ class DeploymentLifecycle:
           return False  # Require this worker's own matching prior stop on either side of the repair.
       if current and (current["coordinator"] != sender or current["app_id"] != config["NAME"] or current["revision"] != operation["revision"]):
         raise ValueError("Deployment attempt identity conflict")
+      if (current and current.get("job_id") not in (None, "") and operation.get("job_id") is not None
+          and str(current["job_id"]) != str(operation["job_id"])):
+        return False  # A command for a different job cannot change an attempt with the same operation ID.
       if current and operation["action"] == "start" and (current["aborted"] or not current.get("active", False)):
         return False
       # Stage this attempt and affected active flags. Other journal entries keep their object identity.
@@ -728,6 +744,9 @@ class DeploymentLifecycle:
           current["stateless_replacement"] = True
         if repair_start:
           current.update(parent_operation_id=parent, job_id=job_id)  # The already-stopped worker also fences legacy replay.
+        if unseen_abort:
+          # A job-scoped STOP won admission before any config or runtime binding existed for this attempt.
+          current.update(active=False, stop_disposition=NEVER_STARTED, status="stopped")
       else:
         current = current.copy()  # The transition below only changes top-level fields.
       staged[key] = current
@@ -738,6 +757,10 @@ class DeploymentLifecycle:
       if rejected:
         current["status"] = "failed"
         current["error"] = {"code": "CONFIGURATION_REJECTED", "message": ERRORS["CONFIGURATION_REJECTED"]}
+      if predecessor_key is not None:
+        # Backfill the displaced row in the same commit that fences it and admits the replacement.
+        staged[predecessor_key] = dict(staged[predecessor_key], job_id=operation["job_id"])
+        current["legacy_predecessor_key"] = predecessor_key  # A retry can finish an interrupted config write.
       self._save(staged)  # A failed write must leave cleanup and publication on the old snapshot.
       self.records = staged
       if repair_evidence is not None or repair_start:
@@ -769,13 +792,42 @@ class DeploymentLifecycle:
     self._replacement_revisions[identity] = max(record["revision"], self._replacement_revisions.get(identity, 0))
     self._legacy_repair_aborts.setdefault(app_id, set()).add((job_id, 0))
 
-  def can_replace_stateless_worker(self, incoming, previous):
+  def legacy_replacement_row(self, name):
+    """Find the only active legacy deployment eligible for a historical binding.
+
+    Parameters
+    ----------
+    name : str
+      Pipeline name, read while holding admission.
+
+    Returns
+    -------
+    dict or None
+      Local identity snapshot for out-of-lock verification.
+
+    Examples
+    --------
+    >>> lifecycle.legacy_replacement_row("worker")  # doctest: +SKIP
+    """
+    occupants = [row for row in self.records.values() if row.get("active") and row.get("app_id") == name]
+    if len(occupants) != 1:
+      return None  # Multiple active records make ownership ambiguous, even if one row has a known job.
+    row = occupants[0]
+    if (row.get("job_id") in (None, "") and row.get("attempt") == "deploy" and row.get("aborted") is False
+        and row.get("status") != "stopped" and type(row.get("revision")) is int and row["revision"] >= 0):
+      # Observation status can change during verification. Admission rechecks identity and components independently.
+      return {field: row[field] for field in ("operation_id", "attempt", "revision", "coordinator", "node_addr", "app_id")}
+    return None
+
+  def can_replace_stateless_worker(self, incoming, previous, predecessor=None):
     """Check local ownership and identity before applying a complete replacement.
 
     Parameters
     ----------
     incoming, previous : dict
       Requested pipeline and its local occupant, if one exists.
+    predecessor : tuple, optional
+      Worker-verified legacy row identity and signed component identities.
 
     Returns
     -------
@@ -791,17 +843,43 @@ class DeploymentLifecycle:
     job_id = str(operation.get("job_id"))
     specs = previous.get("DEEPLOY_SPECS") or {}
     tracked = previous.get(OPERATION_KEY)
+    admitted = self.records.get(self.key(operation), {})
+    if admitted.get("stateless_replacement"):
+      # The operation ID is immutable. A resend cannot introduce a component missing from the admission journal.
+      accepted = {(item["signature"], item["instance_id"]) for item in admitted["instances"]}
+      if stateless_worker_identities(incoming) != accepted:
+        return False
+    legacy = self.legacy_replacement_row(incoming["NAME"])
+    if legacy is not None:
+      if predecessor is None or predecessor[0] != legacy or legacy["revision"] >= operation["revision"]:
+        return False  # A still-active blank row needs verified ownership and strictly newer input.
+      row = self.records[self.key(legacy)]
+      instances = [(item["signature"], item["instance_id"]) for item in row["instances"]]
+      if len(instances) != len(predecessor[1]) or frozenset(instances) != predecessor[1] or (
+          stateless_worker_identities(incoming) != predecessor[1]):
+        return False  # Require agreement between signed placement, local journal and requested components.
+      if not previous:
+        return True
+      return self._matches_legacy_occupant(incoming, previous, legacy, predecessor[1])
+    if predecessor is not None:
+      return False  # Ownership changed while the worker was checking remote evidence.
+    # Journal state also owns the name when the canonical config is newer, unavailable or already removed.
+    for record in self.records.values():
+      if not record.get("active") or record["app_id"] != incoming["NAME"]:
+        continue
+      if record["revision"] >= operation["revision"] and self.key(record) != self.key(operation):
+        return False  # A conflicting active record orders starts even when its job is unknown or stopped.
+      if str(record.get("job_id")) != job_id:
+        if record.get("status") != "stopped" or previous:
+          return False  # Several active rows cannot silently account for a new job or a blank predecessor.
     if not previous:
-      # Journal state still owns the name and orders starts after the config file is gone.
-      for record in self.records.values():
-        if not record.get("active") or record["app_id"] != incoming["NAME"]:
-          continue
-        if str(record.get("job_id")) != job_id:
-          if record.get("status") != "stopped":
-            return False
-        elif record["revision"] >= operation["revision"] and self.key(record) != self.key(operation):
-          return False
       return True
+    if admitted.get("stateless_replacement") and admitted.get("legacy_predecessor_key"):
+      # The previous config file can still be present after both journal transitions were committed.
+      displaced = self.records.get(admitted["legacy_predecessor_key"], {})
+      if (not displaced.get("active") and str(displaced.get("job_id")) == job_id
+          and self._matches_legacy_occupant(incoming, previous, displaced, accepted)):
+        return True
     if (str(specs.get("job_id")) != job_id
         or str(previous.get("OWNER", "")).lower() != str(incoming.get("OWNER", "")).lower()):
       return False  # An occupied pipeline name must still identify this job and its owner.
@@ -814,6 +892,169 @@ class DeploymentLifecycle:
       return stateless_worker_identities(incoming) == stateless_worker_identities(previous)
     except ValueError:
       return False
+
+  @staticmethod
+  def _matches_legacy_occupant(incoming, previous, row, components):
+    """Check a surviving configuration against the exact tracked predecessor.
+
+    Parameters
+    ----------
+    incoming, previous, row : dict
+      Proposed pipeline, existing canonical config and verified legacy row.
+    components : frozenset
+      Verified component identities.
+
+    Returns
+    -------
+    bool
+      Whether any surviving config belongs to the same predecessor.
+
+    Examples
+    --------
+    >>> DeploymentLifecycle._matches_legacy_occupant(incoming, previous, row, components)  # doctest: +SKIP
+    True
+    """
+    tracked = previous.get(OPERATION_KEY) or {}
+    specs = previous.get("DEEPLOY_SPECS") or {}
+    job = str(incoming[OPERATION_KEY]["job_id"])
+    spec_job, tracked_job = specs.get("job_id"), tracked.get("job_id")
+    return ((spec_job in (None, "") or str(spec_job) == job) and (tracked_job in (None, "") or str(tracked_job) == job)
+            and type(specs.get("revision")) is int and specs["revision"] == row["revision"]
+            and type(tracked.get("revision")) is int and tracked["revision"] == row["revision"]
+            and str(previous.get("OWNER", "")).lower() == str(incoming.get("OWNER", "")).lower()
+            and all(tracked.get(field) == row[field] for field in ("operation_id", "attempt", "coordinator"))
+            and stateless_worker_identities(previous) == components)
+
+  def _has_attempt_binding(self, key, current, business):
+    """Look for an exact local configuration or runtime attempt under admission.
+
+    Parameters
+    ----------
+    key : str
+      Operation and attempt key.
+    current : dict
+      Current canonical occupant of the pipeline name.
+    business : object or None
+      Worker BusinessManager, when initialized.
+
+    Returns
+    -------
+    bool
+      Whether a canonical stream or live runtime recognizes the attempt.
+
+    Examples
+    --------
+    >>> lifecycle._has_attempt_binding("operation|deploy", {}, None)  # doctest: +SKIP
+    False
+    """
+    tracked = current.get(OPERATION_KEY)
+    if tracked and self.key(tracked) == key:
+      return True  # A config can survive removal failure or be loaded after a restart.
+    if any(attempt == key for attempt, _, _ in self.plugins):
+      return True  # Attachment happens before construction, including while the plugin value is None.
+    return business is not None and any(
+      getattr(plugin, "_deployment_operation_key", None) == key for plugin in list(business.current_instances.values()))
+
+  def admit_stop(self, config, sender, validated, current, business):
+    """Fence a scoped STOP and classify a positively unseen deployment attempt.
+
+    Parameters
+    ----------
+    config : dict
+      Authenticated STOP envelope.
+    sender : str
+      Transport sender.
+    validated : bool
+      Transport authorization result.
+    current : dict
+      Current canonical occupant, read under the admission lock.
+    business : object or None
+      The worker's BusinessManager.
+
+    Returns
+    -------
+    bool
+      Whether the exact STOP may take effect.
+
+    Examples
+    --------
+    >>> lifecycle.admit_stop(stop, sender, True, current, business)  # doctest: +SKIP
+    True
+    """
+    operation = config[OPERATION_KEY]
+    if operation.get("node_addr", self.node_addr) != self.node_addr:
+      return False  # Reject a STOP explicitly scoped to a different worker.
+    key = self.key(operation)
+    tracked = current.get(OPERATION_KEY)
+    if tracked and self.key(tracked) == key:
+      current_job = tracked.get("job_id")
+      if (tracked.get("revision") != operation.get("revision") or tracked.get("coordinator") != sender
+          or (current_job not in (None, "") and operation.get("job_id") is not None
+              and str(current_job) != str(operation["job_id"]))):
+        return False  # A STOP for a conflicting revision or job cannot delete a surviving config.
+    # An operation prefix belongs to the sender's key. Legacy STOPs continue ordinary shutdown without this disposition.
+    scoped = (validated is True and isinstance(sender, str) and operation.get("coordinator") == sender
+              and operation.get("attempt") == "deploy" and type(operation.get("job_id")) is int
+              and operation["job_id"] > 0 and type(operation.get("revision")) is int and operation["revision"] >= 0
+              and not config.get("PLUGINS") and isinstance(config["NAME"], str) and bool(config["NAME"])
+              and re.fullmatch(hashlib.sha256(sender.encode()).hexdigest()[:16] + r"-[0-9a-f]{32}", operation["operation_id"]))
+    with self.lock:
+      unseen = bool(scoped and key not in self.records and not self._has_attempt_binding(key, current, business))
+      return self.admit(config, sender, validated, unseen_abort=unseen)
+
+  def recover_stateless_abort(self, name, operation, sender, current, business, stopping_since):
+    """Attest a pristine historical v1 abort after authenticating the terminal dispatch.
+
+    Parameters
+    ----------
+    name : str
+      Exact app name from the verified terminal snapshot.
+    operation : dict
+      Query whose original terminal dispatch has been independently verified.
+    sender : str
+      Historical coordinator and authenticated transport sender.
+    current : dict
+      Current canonical occupant, read under the admission lock.
+    business : object or None
+      Current runtime instances when the manager has initialized.
+    stopping_since : float
+      Verified start of the historical STOP dispatch phase.
+
+    Returns
+    -------
+    bool
+      Whether an existing row can supply the never-started receipt.
+
+    Examples
+    --------
+    >>> lifecycle.recover_stateless_abort(name, query, sender, current, business, stopping_since)  # doctest: +SKIP
+    True
+    """
+    key = self.key(operation)
+    with self.lock:
+      row = self.records.get(key)
+      if (row is None or row.get("operation_id") != operation["operation_id"] or row.get("attempt") != "deploy"
+          or row.get("app_id") != name or row.get("coordinator") != sender or row.get("node_addr") != self.node_addr
+          or type(row.get("job_id")) is not int or row["job_id"] != operation["job_id"]
+          or type(row.get("revision")) is not int or row["revision"] != operation["revision"]
+          or row.get("active") is not False or row.get("aborted") is not True or row.get("instances") != []
+          or self._has_attempt_binding(key, current, business)):
+        return False
+      if row.get("stop_disposition") == NEVER_STARTED and row.get("status") == "stopped":
+        self._published.pop(key, None)  # Let a querying coordinator recover an exact receipt lost after delivery.
+        return True
+      pristine = {"operation_id", "attempt", "app_id", "node_addr", "coordinator", "job_id", "revision", "active",
+                  "aborted", "instances", "sequence", "status", "updated_at", "peers"}
+      if (set(row) != pristine or type(row["sequence"]) is not int or row["sequence"] != 0
+          or row["status"] != "stopping" or type(row["updated_at"]) not in (int, float)
+          or not stopping_since <= row["updated_at"] or sender not in row["peers"]):
+        return False  # Exclude v1 admission, observation, repair, retirement copies and other journal formats.
+      # Only the old v1 dispatch may explain this row: successful admission wrote its marker and nonempty instances first.
+      staged = self.records.copy()
+      staged[key] = dict(row, status="stopped", stop_disposition=NEVER_STARTED)
+      self._save(staged)  # An interruption leaves either the original fenced row or the identical row with a receipt.
+      self.records = staged
+      return True
 
   def _repair_stop_commit(self, proof, name, job_id, instance_id, parent, sender):
     """Read the exact local STOP shared by repair preflight and tracked start.
@@ -1301,6 +1542,7 @@ class DeploymentLifecycle:
     with self.lock:
       record = self.records.get(self.key(operation), {})
       return (record.get("aborted") is True and record.get("status") == "stopped"
+              and (operation["attempt"] != "deploy" or record.get("instances") or record.get("stop_disposition") == NEVER_STARTED)
               and record.get("app_id") == config.get("NAME")
               and record.get("revision") == operation.get("revision")
               and record.get("coordinator") == operation.get("coordinator"))
@@ -1699,6 +1941,12 @@ class DeploymentLifecycle:
         if record["attempt"] == "inspect":
           if time.time() >= record["expires_at"]:
             continue  # Expired previews have no dispatch or retry obligations.
+        elif record.get("stop_disposition") == NEVER_STARTED:
+          if (record["attempt"] != "deploy" or record.get("active") is not False or record.get("aborted") is not True
+              or record["status"] != "stopped" or record["instances"] != [] or record["node_addr"] != self.node_addr):
+            continue  # Only an intact receipt can attest this worker once its node identity has changed.
+        elif record["attempt"] == "deploy" and record["aborted"] and not record["instances"]:
+          continue  # An empty legacy deploy stop has no affirmative shutdown or never-started evidence.
         elif not record.get("active", False) and "error" not in record:
           continue
         if record.get("active", False):
@@ -1771,6 +2019,7 @@ class DeploymentLifecycle:
       # Terminal checkpoints are private journal state as well.
       record.pop("terminal_report_digest", None)
       record.pop("retired_operation_id", None)  # Only the local worker consumes this private precondition.
+      record.pop("legacy_predecessor_key", None)  # Only the worker recovers an interrupted canonical config write.
       for instance in record["instances"]:
         instance.pop("possibly_started", None)
         instance.pop("process_id", None)

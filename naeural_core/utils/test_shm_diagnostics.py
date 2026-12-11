@@ -469,7 +469,8 @@ class ShmDiagnosticsTests(unittest.TestCase):
     with mock.patch.dict(_CV._pre_process.__globals__, {"get_serving_process_given_ai_engine": resolve}):
       for engines, startup_params in cases:
         business = _BusinessManager()
-        business._dct_current_instances = {"test": types.SimpleNamespace(cfg_ai_engine=engines)}
+        business._dct_current_instances = {"test": types.SimpleNamespace(cfg_ai_engine=engines, done_loop=False)}
+        business._dct_stop_timings = {}  # No instance is draining in the routing cases.
         business.dct_instances_details = {"test": ("stream", "plugin", {
           "STARTUP_AI_ENGINE_PARAMS": startup_params,
         })}

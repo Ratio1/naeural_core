@@ -42,6 +42,8 @@ _GPU_SNAPSHOT_UNSET = object()
 class SMConst:
   PCOUNT = 'PCOUNT'
   PTIME = 'PTIME'
+  IDLE_TIMEOUT = 'IDLE_TIMEOUT'
+  DEFAULT_IDLE_TIMEOUT = 3600
   CREATED_DATE = 'CREATED_DATE'
   DATA = 'DATA'
   TYPE = 'TYPE'
@@ -188,6 +190,8 @@ class ServingManager(Manager):
     self.log_timeouts_last_ts = None
     self.log_timeouts_period = log_timeouts_period
     self._servers = {}
+    # Keep logical handles so ownership follows current coverage aliases.
+    self._live_server_handles = set()
     # Failed teardown is not routable, but its process/handles remain owned.
     # A new generation of the same worker is blocked until these are released.
     self._pending_cleanup = {}
@@ -331,7 +335,48 @@ class ServingManager(Manager):
   
   @property
   def _server_collector_timedelta(self):
-    return self.cfg_serving_environment.get(ct.SERVING.SERVER_COLLECTOR_TIMEDELTA, 3600)
+    return self.cfg_serving_environment.get(ct.SERVING.SERVER_COLLECTOR_TIMEDELTA, SMConst.DEFAULT_IDLE_TIMEOUT)
+
+  def _resolve_idle_timeout(self, server_name, upstream_config, engine_idle_timeout, model_config):
+    """Choose the idle timeout once for a physical worker generation.
+
+    Null values leave the setting unspecified. Invalid values fall through to
+    the next source. Zero makes an unused worker eligible on its next scan.
+
+    Parameters
+    ----------
+    server_name : str
+      Physical worker identity for configuration messages.
+    upstream_config, model_config : dict
+      Explicit startup settings and model defaults, respectively.
+    engine_idle_timeout : int, float or None
+      Optional timeout supplied by the AI engine's configuration.
+
+    Returns
+    -------
+    int or float
+      Finite, nonnegative timeout in seconds.
+
+    Examples
+    --------
+    >>> manager._resolve_idle_timeout('MODEL', {'SERVER_COLLECTOR_TIMEDELTA': 2}, 3, {})
+    2
+    """
+    key = ct.SERVING.SERVER_COLLECTOR_TIMEDELTA
+    # Keep the node-wide setting as the fallback even though ordinary model keys merge differently.
+    candidates = (
+      ('startup', upstream_config.get(key)),
+      ('AI engine', engine_idle_timeout),
+      ('model default', model_config.get(key)),
+      ('node', self._server_collector_timedelta),
+    )
+    for source, value in candidates:
+      if value is None:  # Absent and explicitly null values both defer to the next source.
+        continue
+      if type(value) in (int, float) and 0 <= value < float('inf'):
+        return value  # The first valid setting wins and remains fixed until the worker restarts.
+      self.P(f"Ignoring invalid {source} {key} for serving process '{server_name}'.", color='y')
+    return SMConst.DEFAULT_IDLE_TIMEOUT  # Last resort when all four sources are absent or invalid.
     
   @property
   def _server_collector_delay(self):
@@ -369,8 +414,19 @@ class ServingManager(Manager):
     replaced_server, main_server : str
       Normalized alias and physical serving identities. An alias must not hide
       unfinished cleanup belonging to a former worker with the same name.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> manager._assign_server('MODEL', 'MODEL_CUSTOM')
     """
     assert main_server in self._servers
+    # A worker retiring after a planned stop still owns its former routing names.
+    if self._has_planned_cleanup(replaced_server):
+      return
     self._retry_pending_cleanup(replaced_server)
     if replaced_server not in self._servers:
       self._servers[replaced_server] = {}
@@ -820,6 +876,26 @@ class ServingManager(Manager):
     if error is not None:
       raise error
 
+  def _has_planned_cleanup(self, server_name):
+    """Check whether a planned stop still owns a physical or covered handle.
+
+    Parameters
+    ----------
+    server_name : str
+      Normalized serving handle.
+
+    Returns
+    -------
+    bool
+      Whether its previous generation still owns process or IPC resources.
+
+    Examples
+    --------
+    >>> if manager._has_planned_cleanup('MODEL'):
+    ...   print('cleanup pending')
+    """
+    return any(server_name in pending.get('planned_handles', ()) for pending in self._pending_cleanup.values())
+
   def _server_wait_time(self, server_name):
     server_name = self.get_server_name(server_name)
     if server_name not in self._servers:
@@ -829,7 +905,8 @@ class ServingManager(Manager):
     wait_time = _server.CONFIG[SMConst.MAX_WAIT_TIME_KEY]
     return wait_time
 
-  def _create_server(self, server_name, server_class_name=None, upstream_config=None, inprocess=False):
+  def _create_server(self, server_name, server_class_name=None, upstream_config=None, inprocess=False,
+                     engine_idle_timeout=None):
     """Start and register a worker while retaining ownership until success.
 
     Parameters
@@ -840,12 +917,18 @@ class ServingManager(Manager):
       Existing model startup overrides.
     inprocess : bool
       Run locally without allocating an IPC image buffer.
+    engine_idle_timeout : int, float or None
+      Timeout from the AI engine, when this startup came from engine discovery.
 
     Returns
     -------
     str or None
       Registered identity on success, or None for a failed worker handshake.
       Runtime exceptions propagate after all owned cleanup has been attempted.
+
+    Examples
+    --------
+    >>> name = manager._create_server('MODEL', engine_idle_timeout=120)
     """
     upstream_config = upstream_config or {}
     self._retry_pending_cleanup(server_name)
@@ -925,9 +1008,8 @@ class ServingManager(Manager):
         return None
       # endif download_success
 
-      # now merge the dicts
-      for k,v in dct_custom_config.items():
-        _default_config[k] = v
+      # Downloaded defaults apply to this worker only, even when class discovery is cached.
+      _default_config = {**_default_config, **dct_custom_config}
     # end CUSTOM_DOWNLOADABLE_MODEL
 
     # The manager owns startup resources until the entire registration path
@@ -936,6 +1018,9 @@ class ServingManager(Manager):
     npy_shm, _server = None, None
     startup_complete, failed_with_exception = False, False
     try:
+      # Use the same timeout in the parent and child without changing other config precedence.
+      idle_timeout = self._resolve_idle_timeout(server_name, upstream_config, engine_idle_timeout, _default_config or {})
+      upstream_config = {**upstream_config, ct.SERVING.SERVER_COLLECTOR_TIMEDELTA: idle_timeout}
       _version = _default_config.get("MODULE_VERSION", "0.0.0") if isinstance(_default_config, dict) else "0.0"
       self.log.start_timer('create_server_new()')
       self.owner.set_loop_stage('3.serving.start.{}.shm_starting'.format(server_name))
@@ -1008,10 +1093,12 @@ class ServingManager(Manager):
 
       self.log.start_timer('create_server_parents()')
       similar_processes = _server.get_server_parents()
-      covered_servers = _default_config.get(ct.COVERED_SERVERS, [])
+      # Add coverage for this instance without mutating the shared default list.
+      covered_servers = list(_default_config.get(ct.COVERED_SERVERS, []))
       if server_class_name != server_name:
         covered_servers.append(server_class_name)
       self._maybe_complete_servers(server_name, similar_processes, covered_servers)
+      self._servers[server_name][SMConst.IDLE_TIMEOUT] = idle_timeout  # Only the physical worker owns the timer.
       self._reset_usage(server_name)
       self.P("Server '{}' successfully created.".format(server_name), color='g')
       self.show_servers()
@@ -1415,6 +1502,24 @@ class ServingManager(Manager):
     return msg_type, msg_data
 
   def _increment_usage(self, server_name):
+    """Record a prediction on the requested handle and refresh physical activity.
+
+    Per-handle counters still attribute a prediction to the caller's handle.
+
+    Parameters
+    ----------
+    server_name : str or tuple
+      Requested serving handle, possibly covered by another worker.
+
+    Returns
+    -------
+    int or None
+      Updated prediction count, or None if the handle is absent.
+
+    Examples
+    --------
+    >>> count = manager._increment_usage('MODEL')
+    """
     server_name = self.get_server_name(server_name)
     if server_name not in self._servers:
       return None    
@@ -1423,6 +1528,10 @@ class ServingManager(Manager):
       dct_server[SMConst.PCOUNT] = 0
     dct_server[SMConst.PCOUNT] += 1
     dct_server[SMConst.PTIME] = time()
+    # An alias prediction is real work for the worker the collector can stop.
+    coverage = dct_server.get(SMConst.COVERED_BY)
+    if coverage in self._servers:
+      self._servers[coverage][SMConst.PTIME] = dct_server[SMConst.PTIME]
     return dct_server[SMConst.PCOUNT]
   
   def _reset_usage(self, server_name):
@@ -1444,7 +1553,32 @@ class ServingManager(Manager):
   ###                   ###
   #########################
   
-  def maybe_start_server(self, server_name, upstream_config=None, inprocess=False):
+  def maybe_start_server(self, server_name, upstream_config=None, inprocess=False, engine_idle_timeout=None):
+    """Return a serving handle, starting its worker on demand when possible.
+
+    Planned cleanup can defer startup until the old worker has released its
+    process and resources. A deferral does not count as a startup failure.
+
+    Parameters
+    ----------
+    server_name : str or tuple or list
+      Logical handle, optionally expressed as a class and model instance ID.
+    upstream_config : dict or None, optional
+      Explicit startup settings for a new worker.
+    inprocess : bool, optional
+      Run a new worker in the current process.
+    engine_idle_timeout : int, float or None, optional
+      Timeout supplied by the AI engine during startup.
+
+    Returns
+    -------
+    str or None
+      Active handle, or None if startup failed or must wait for cleanup.
+
+    Examples
+    --------
+    >>> handle = manager.maybe_start_server(('MODEL', 'custom'))
+    """
     result, server_class_name = None, None
     if isinstance(server_name, (list, tuple)):
       if len(server_name) != 2:
@@ -1452,14 +1586,27 @@ class ServingManager(Manager):
         return None
       server_class_name, _ = server_name # this extracts the actual serving process name
     server_name = self.get_server_name(server_name) # this constructs the instance name that can be <SERVING>_<INSTANCE>
+    entry = self._servers.get(server_name)
+    if entry is not None and not entry[SMConst.SERVER].inprocess:
+      exit_code = entry[SMConst.SERVER].exitcode
+      if exit_code is not None:
+        # A quiet, live consumer still needs its worker replaced after an unexpected exit.
+        worker_name = entry.get(SMConst.COVERED_BY, server_name)
+        msg = f"Serving process '{worker_name}' exited unexpectedly with code {exit_code}."
+        self.P(msg, color='r')
+        self._create_notification(notif=ct.NOTIFICATION_TYPE.STATUS_EXCEPTION, msg=msg)
+        self._cleanup_server(worker_name)
     if server_name not in self._servers:
+      if self._has_planned_cleanup(server_name):  # The collector reaps this generation once it exits.
+        return None
       self.P("`maybe_start_server`: '{}' server NOT available. Attempting to start server...".format(
         server_name), color='y')
       result = self._create_server(
         server_name=server_name,  # full name
         server_class_name=server_class_name, # just the serving process
         upstream_config=upstream_config,
-        inprocess=inprocess
+        inprocess=inprocess,
+        engine_idle_timeout=engine_idle_timeout,
         )
       if result is None or result not in self._servers:
         self.__server_failures[server_name] += 1
@@ -1511,14 +1658,20 @@ class ServingManager(Manager):
     return self._servers[server_name][SMConst.SERVER].config_model.get('CLOSE_IF_UNUSED', False)
 
   def maybe_stop_unused_server(self, server_name):
-    """
-    This method will check if the server should be closed due to being unused.
-    For this to have any effect the server must have
-    Args:
-      server_name: str or tuple, the server name to check
+    """Stop an unused physical worker that opts in to immediate shutdown.
 
-    Returns:
+    Parameters
+    ----------
+    server_name : str or tuple
+      Unused serving handle identified by the caller.
 
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> manager.maybe_stop_unused_server('MODEL')
     """
     server_name = self.get_server_name(server_name)
     if server_name not in self._servers:
@@ -1527,7 +1680,7 @@ class ServingManager(Manager):
       return
     if self.close_if_unused(server_name):
       self.P("Server '{}' is not used and should be stopped. Stopping...".format(server_name), color='y')
-      self.stop_server(server_name)
+      self._stop_unused_server(server_name)  # Keep planned stop errors out of the main loop.
     return
 
   def is_parallel(self, server_name):
@@ -1789,22 +1942,31 @@ class ServingManager(Manager):
         self.P("Received from '{}' predict message '{}': {}".format(
           server_name, msg_type, type(msg_data)))
     
-    self.collect_and_stop_idle_servers()
+    self.collect_and_stop_idle_servers([server_name])  # A completed request is active on this pass.
     return msg_data
   
   
   def server_runs_on_empty_input(self, server_name):
-    svr = self._get_server(server_name)
-    if svr is not None:
-      # using svr.cfg_... is triky as the svr is initiated on different process
-      # so we use the copy of config date received from parent
-      runs_on_empty_input = svr.config_data['RUNS_ON_EMPTY_INPUT']
-    else:
-      runs_on_empty_input = None
-      self.P("Attempted to call a inexisting server '{}'".format(
-        self.get_server_config(server_name)
-      ), color='r')
-    return runs_on_empty_input
+    """Check whether an existing worker expects periodic empty input.
+
+    Parameters
+    ----------
+    server_name : str or tuple
+      Requested serving handle.
+
+    Returns
+    -------
+    bool
+      Whether to send an empty input through the ordinary prediction route.
+
+    Examples
+    --------
+    >>> if manager.server_runs_on_empty_input('MODEL'):
+    ...   manager.predict('MODEL', [])
+    """
+    worker = self._get_server(server_name)
+    # An empty slot does not start a worker when cleanup has deferred its replacement.
+    return worker is not None and worker.config_data['RUNS_ON_EMPTY_INPUT']
   
   def maybe_run_monitor(self):
     self._monitor_counter += 1
@@ -1980,44 +2142,126 @@ class ServingManager(Manager):
   
   
   
+  def set_live_servers(self, serving_handles):
+    """Record current business demand independently of prediction activity.
+
+    Parameters
+    ----------
+    serving_handles : iterable
+      Serving handles from the same discovery pass used for startup.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> manager.set_live_servers([('MODEL', 'custom')])
+    """
+    # Store canonical logical names. A newly installed coverage alias can change the physical owner.
+    self._live_server_handles = {self.get_server_name(handle) for handle in serving_handles}
+
+  def get_unused_server_names(self, last_servers_run=()):
+    """List physical workers with no live owner or work in the current pass.
+
+    Parameters
+    ----------
+    last_servers_run : iterable, optional
+      Handles that received predictions in this pass.
+
+    Returns
+    -------
+    list of str
+      Physical worker names that are eligible for planned shutdown.
+
+    Examples
+    --------
+    >>> unused = manager.get_unused_server_names()
+    """
+    active_handles = self._live_server_handles.union(self.get_server_name(handle) for handle in last_servers_run)
+    # Use registry coverage so an owner or request on any alias protects the physical worker.
+    active_workers = {self._servers[handle].get(SMConst.COVERED_BY, handle)
+                      for handle in active_handles if handle in self._servers}
+    return [name for name, entry in self._servers.items()
+            if entry.get(SMConst.COVERED_BY) is None and name not in active_workers]
+
+  def _stop_unused_server(self, server_name):
+    """Attempt planned teardown and preserve incomplete cleanup for later passes.
+
+    Parameters
+    ----------
+    server_name : str
+      Physical worker with no current owner or prediction.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> manager._stop_unused_server('MODEL')
+    """
+    # Reserve any aliases removed during cleanup as well as the worker's own name.
+    handles = {name for name, entry in self._servers.items() if entry.get(SMConst.COVERED_BY) == server_name}
+    handles.add(server_name)
+    try:
+      self.stop_server(server_name)
+    except Exception as exc:
+      pending = self._pending_cleanup.get(server_name)
+      if pending is not None:
+        # A slow stop must not permit a second generation through a former alias.
+        pending['planned_handles'] = handles
+      msg = f"Planned stop of serving process '{server_name}' failed: {exc}"
+      self.P(msg, color='r')
+      self._create_notification(notif=ct.NOTIFICATION_TYPE.STATUS_EXCEPTION, msg=msg)
+
   def collect_and_stop_idle_servers(self, last_servers_run=None, force_collection=False):
+    """Reap retired workers and stop expired workers without current demand.
+
+    Parameters
+    ----------
+    last_servers_run : iterable or None, optional
+      Logical handles that received predictions in the current pass.
+    force_collection : bool, optional
+      Bypass the usual collection cadence.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> manager.collect_and_stop_idle_servers(force_collection=True)
+    """
     if not force_collection:
       if self._collector_call_counter < self._server_collector_delay:
         self._collector_call_counter += 1
         return
       else:
         self._collector_call_counter = 0
-      
+
     self.log.start_timer('idle_shutdown')
-    current_servers = list(self._servers.keys())
-    for server_name in current_servers:
-      if server_name not in self._servers:
-        # already deleted within the loop :)
-        continue
-      if self._servers[server_name].get(SMConst.COVERED_BY) is not None:
-        # this is a alias server covered by someone else
-        continue
-      count = self._servers[server_name][SMConst.PCOUNT]
-      last_time = self._servers[server_name][SMConst.PTIME]
+    for server_name, pending in list(self._pending_cleanup.items()):
+      worker = pending['server']
+      # Skip live retirees to avoid waiting on the same timed-out process every pass.
+      if 'planned_handles' in pending and (worker is None or worker.inprocess or not worker.is_alive()):
+        try:
+          self._retry_pending_cleanup(server_name)
+        except Exception:
+          # Retry keeps ownership and records failures in the existing bounded cleanup diagnostics.
+          pass
+
+    for server_name in self.get_unused_server_names(last_servers_run or ()):
+      entry = self._servers[server_name]
+      count = entry[SMConst.PCOUNT]
+      last_time = entry[SMConst.PTIME]
+      idle_timeout = entry[SMConst.IDLE_TIMEOUT]
       delay = time() - last_time
-      if delay > self._server_collector_timedelta:
-        msg1 = "'{}' server forced shutdown initiated".format(server_name)          
-        msg2 = "WARNING: Serving process '{}' idle {:.1f}s > {}s (usage: {}). {}Shutting down...".format(
-          server_name, delay, self._server_collector_timedelta, count,
-          "Last `parallel_predict` on {}. ".format(self.log.time_to_str(last_time)), # if last_servers_run is not None else '',
-          )
-        self.P(msg2, color='r')
-        if self._server_collector_timedelta < 3600:
-          msg1 = msg1 + ' - SERVER_COLLECTOR_TIMEDELTA:{} may be too low!'.format(self._server_collector_timedelta)
-          self.P("  " + msg1, color='r')
-        self._create_notification(
-          notif=ct.NOTIFICATION_TYPE.STATUS_EXCEPTION, 
-          msg=msg1, 
-          info=msg2,
-        )
-        self.get_active_servers(show=True)
-        self.stop_server(server_name)
-        self.show_servers('Post server-cleanup serving process status:')
+      if delay > idle_timeout:
+        # Routine reclamation is a lifecycle log. The stop path reports genuine failures separately.
+        self.P(f"Serving process '{server_name}' idle {delay:.1f}s > {idle_timeout}s "
+               f"(usage: {count}, last activity: {self.log.time_to_str(last_time)}). Shutting down...", color='y')
+        self._stop_unused_server(server_name)
     self.log.stop_timer('idle_shutdown')
     return
 
@@ -2108,7 +2352,10 @@ class ServingManager(Manager):
         lines.append("  Created:  {}".format(when_created))
         lines.append("  Last run: {}".format(str_last_run))
         lines.append("  Run cnt:  {}".format(count))
-        lines.append("  Idle/Max: {:.0f}s/{:.0f}s".format(idle_time, self._server_collector_timedelta))
+        # Report the effective policy of the physical worker, including when displaying its alias.
+        worker_entry = self._servers.get(covered_by or server_name, {})
+        timeout = worker_entry.get(SMConst.IDLE_TIMEOUT, SMConst.DEFAULT_IDLE_TIMEOUT)
+        lines.append("  Idle/Max: {:.0f}s/{}s".format(idle_time, timeout))
         if covered_by is not None:
           lines.append("  SHM: covered handle; request transport=pipe; allocation reported under {}".format(covered_by))
         elif self._get_server(server_name).inprocess:

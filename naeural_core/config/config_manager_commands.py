@@ -93,13 +93,13 @@ class ConfigCommandHandlers:
     if abort_query:
       try:
         # Authenticate the original, unchanged dispatch outside admission. A query never passes through config update.
-        stopping_since = verify_terminal_abort(self.owner.blockchain_manager, operation, stream_name, sender_addr, lifecycle.node_addr)
+        verified_abort = verify_terminal_abort(self.owner.blockchain_manager, operation, stream_name, sender_addr, lifecycle.node_addr)
       except Exception:
         return  # Malformed or unverifiable historical records cannot attest local shutdown.
-      if stopping_since is not None:
+      if verified_abort:
         with lifecycle.lock:
           lifecycle.recover_stateless_abort(stream_name, operation, sender_addr,
-                                            self.dct_config_streams.get(stream_name, {}), self.owner._business_manager, stopping_since)
+                                            self.dct_config_streams.get(stream_name, {}), self.owner._business_manager)
       return
     if replacement_start:
       with lifecycle.lock:

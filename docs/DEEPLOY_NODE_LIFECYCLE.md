@@ -28,14 +28,18 @@ and prior-placement retirement requires separate confirmation.
 `action=query_stateless_abort_v1`, `attempt=deploy` accepts the normal exact
 operation scope with `node_addr` and `terminal_operation`. The latter contains
 the unchanged signed terminal failed stateless snapshot from the original
-coordinator. The worker verifies the sender, network, planned components and
-persisted dispatch intent. A successful old v1 START always journaled the v1
-marker and nonempty instances before changing config. The query checks for the
-exact inactive, empty historical abort at sequence zero with its first journal
-write at or after the signed start of STOP dispatch. An ambiguous time or a
-local config, runtime, observation, repair or retirement binding leaves the
-attempt unconfirmed. The query updates only that existing abort receipt and
-reuses the signed publisher. Older workers reject the query action.
+coordinator. The worker verifies the sender, network, planned components,
+dispatch intent and original unconfirmed roster. A later signed snapshot can
+carry the original STOP phase transition and earliest completion event after
+the initial completion leaves the eight history slots. A successful old v1
+START always journaled the v1 marker and nonempty instances before changing
+config. The query requires the exact inactive, empty historical abort at
+sequence zero. The authoritative dispatch and private local evidence do not
+depend on synchronizing the worker and oracle clocks. An active or already
+published unmarked empty row, a local config or runtime binding, or evidence
+of observation, repair or retirement leaves cleanup unconfirmed. The query
+updates only that existing abort receipt and reuses the signed publisher.
+Older workers reject the query action.
 
 Before an update, `action: retire`, `attempt: retire` binds the old placement to
 `revision` and `expected_previous_operation_id` (null for an untracked revision
@@ -259,6 +263,8 @@ replacement. The start can carry `DEEPLOY_OPERATION.predecessor` with `pointer`
 and `operation`, the unchanged signed publication pointer and completed
 successful operation, and `node_addr`, the exact historical plan slot. Both
 signatures must match the coordinator already stored in the old journal row.
+An early publication pointer can omit `plan_cid`. The exact signed successful
+operation always pins that CID, and a pointer that includes it must agree.
 The worker checks the network, job, owner, app, predecessor operation and
 revision, and the per-worker component set. It matches that set to both the
 journal and the new requested config. The original Core writer stored the

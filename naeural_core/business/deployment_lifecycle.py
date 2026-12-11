@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import tempfile
@@ -1002,7 +1003,7 @@ class DeploymentLifecycle:
       unseen = bool(scoped and key not in self.records and not self._has_attempt_binding(key, current, business))
       return self.admit(config, sender, validated, unseen_abort=unseen)
 
-  def recover_stateless_abort(self, name, operation, sender, current, business, stopping_since):
+  def recover_stateless_abort(self, name, operation, sender, current, business):
     """Attest a pristine historical v1 abort after authenticating the terminal dispatch.
 
     Parameters
@@ -1017,8 +1018,6 @@ class DeploymentLifecycle:
       Current canonical occupant, read under the admission lock.
     business : object or None
       Current runtime instances when the manager has initialized.
-    stopping_since : float
-      Verified start of the historical STOP dispatch phase.
 
     Returns
     -------
@@ -1027,7 +1026,7 @@ class DeploymentLifecycle:
 
     Examples
     --------
-    >>> lifecycle.recover_stateless_abort(name, query, sender, current, business, stopping_since)  # doctest: +SKIP
+    >>> lifecycle.recover_stateless_abort(name, query, sender, current, business)  # doctest: +SKIP
     True
     """
     key = self.key(operation)
@@ -1046,10 +1045,13 @@ class DeploymentLifecycle:
       pristine = {"operation_id", "attempt", "app_id", "node_addr", "coordinator", "job_id", "revision", "active",
                   "aborted", "instances", "sequence", "status", "updated_at", "peers"}
       if (set(row) != pristine or type(row["sequence"]) is not int or row["sequence"] != 0
+          or key in self._published or self._delivery_receipts.get(key)
           or row["status"] != "stopping" or type(row["updated_at"]) not in (int, float)
-          or not stopping_since <= row["updated_at"] or sender not in row["peers"]):
+          or not math.isfinite(row["updated_at"]) or not isinstance(row["peers"], list)
+          or any(not isinstance(peer, str) or not peer for peer in row["peers"]) or sender not in row["peers"]):
         return False  # Exclude v1 admission, observation, repair, retirement copies and other journal formats.
       # Only the old v1 dispatch may explain this row: successful admission wrote its marker and nonempty instances first.
+      # Its pristine private journal shape supplies local evidence independently of the coordinator's clock.
       staged = self.records.copy()
       staged[key] = dict(row, status="stopped", stop_disposition=NEVER_STARTED)
       self._save(staged)  # An interruption leaves either the original fenced row or the identical row with a receipt.

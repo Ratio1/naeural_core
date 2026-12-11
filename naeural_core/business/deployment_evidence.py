@@ -109,13 +109,13 @@ def verify_terminal_abort(blockchain, operation, name, sender, node_addr):
 
   Returns
   -------
-  float or None
-    Signed start time for historical STOP dispatch, or no verified query.
+  bool
+    Whether the exact original terminal dispatch remains verifiable.
 
   Examples
   --------
   >>> verify_terminal_abort(blockchain, query, name, sender, node)  # doctest: +SKIP
-  1730000000
+  True
   """
   report = operation["terminal_operation"]
   job, revision = operation.get("job_id"), operation.get("revision")
@@ -123,7 +123,7 @@ def verify_terminal_abort(blockchain, operation, name, sender, node_addr):
       or type(revision) is not int or revision < 0
       or not isinstance(operation.get("operation_id"), str) or not operation["operation_id"] or "|" in operation["operation_id"]
       or not _signs_record(blockchain, report, sender)):
-    return None
+    return False
   if (report.get("network") != blockchain.evm_network or report.get("operation_id") != operation["operation_id"]
       or report.get("app_id") != name or type(report.get("job_id")) is not int or report["job_id"] != job
       or type(report.get("target_revision")) is not int or report["target_revision"] != revision
@@ -131,22 +131,65 @@ def verify_terminal_abort(blockchain, operation, name, sender, node_addr):
       or report.get("phase") != "completed" or report.get("outcome") != "failed"
       or report.get("blocked_phase") != "stopping_failed_rollout"
       or (report.get("error") or {}).get("code") != "BLOCKED_OPERATION_ENDED"):
-    return None
+    return False
   planned = _worker_slots(blockchain, report["nodes"])
   dispatched = _worker_slots(blockchain, report["dispatched_nodes"])
+  unconfirmed = _worker_slots(blockchain, report["unconfirmed_nodes"])
   worker = blockchain.node_address_to_eth_address(node_addr).lower()
-  # The stateless dispatcher persists intent using the exact plan key before it sends v1 START.
+  # The original dispatcher persists exact roster keys before sending v1 START and retains its shutdown gaps.
   if (blockchain.node_address_to_eth_address(operation["node_addr"]).lower() != worker
-      or not dispatched.keys() <= planned.keys() or worker not in dispatched or dispatched[worker] != planned[worker]
+      or not set(unconfirmed.values()) <= set(dispatched.values()) <= set(planned.values())
+      or worker not in unconfirmed or set(report["instances"]) != set(planned.values())
       or not signed_components(report, planned[worker])):
-    return None
-  phase = "stateless_v1_" if report["mutation"] == STATELESS_MUTATIONS[0] else "failed_create_v1_"
-  stop_events = [event["time"] for event in report["events"] if event["phase"] == phase + "stopping_failed_rollout"]
-  ended_at = report["updated_at"]
-  if (not stop_events or any(type(stamp) not in (int, float) or not math.isfinite(stamp)
-                             for stamp in (*stop_events, ended_at)) or min(stop_events) > ended_at):
-    return None  # The journal's first write must agree with the signed transition into STOP dispatch.
-  return min(stop_events)  # An already dispatched STOP can reach a worker after the coordinator finishes.
+    return False
+  return _terminal_abort_history(report)
+
+
+def _terminal_abort_history(report):
+  """Verify the signed STOP transition before the original terminal event.
+
+  Later snapshots retain the immutable dispatch scope and original events
+  even after the initial completion snapshot is overwritten in the ring.
+
+  Parameters
+  ----------
+  report : dict
+    Signed terminal operation for the exact failed stateless rollout.
+
+  Returns
+  -------
+  bool
+    Whether the retained events establish the original STOP and completion order.
+
+  Examples
+  --------
+  >>> _terminal_abort_history(terminal_operation)  # doctest: +SKIP
+  True
+  """
+  sequence, updated_at, events = report.get("sequence"), report.get("updated_at"), report.get("events")
+  if (type(sequence) is not int or sequence <= 0 or type(updated_at) not in (int, float)
+      or not math.isfinite(updated_at) or not isinstance(events, list) or not events):
+    return False
+  prefix = "stateless_v1_" if report["mutation"] == STATELESS_MUTATIONS[0] else "failed_create_v1_"
+  stop_phase = prefix + "stopping_failed_rollout"
+  previous_sequence, stopping_at, completion_at = 0, None, None
+  for event in events:
+    if not isinstance(event, dict):
+      return False  # The signed history consists of sequenced lifecycle events.
+    event_sequence, timestamp, phase = event.get("sequence"), event.get("time"), event.get("phase")
+    if (type(event_sequence) is not int or not previous_sequence < event_sequence <= sequence
+        or type(timestamp) not in (float, int) or not math.isfinite(timestamp) or not isinstance(phase, str)
+        or (completion_at is not None and phase != "completed")
+        or (stopping_at is not None and phase not in (stop_phase, "completed"))):
+      return False  # The failed stateless STOP path cannot resume dispatch or reopen after completion.
+    previous_sequence = event_sequence
+    if phase == stop_phase and stopping_at is None:
+      stopping_at = timestamp  # Capture the original STOP transition, not a later status update.
+    if phase == "completed" and completion_at is None:
+      if stopping_at is None or timestamp < stopping_at:
+        return False  # The original completion must follow STOP dispatch in sequence and coordinator time.
+      completion_at = timestamp
+  return completion_at is not None
 
 
 def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
@@ -177,6 +220,7 @@ def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
   # An enrolled current sender cannot vouch for a different coordinator's old operation.
   if not all(_signs_record(blockchain, record, prior["coordinator"]) for record in (pointer, snapshot)):
     return None
+  # Early published pointers omit plan_cid. The signed successful operation always pins it.
   if (type(job) is not int or job <= 0 or type(snapshot.get("job_id")) is not int or snapshot["job_id"] != job
       or pointer.get("job_id") != str(job) or pointer.get("deleted") is not False
       or snapshot.get("network") != blockchain.evm_network or snapshot.get("app_id") != incoming["NAME"]
@@ -186,7 +230,8 @@ def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
       or pointer["revision"] != prior["revision"] or snapshot["target_revision"] != prior["revision"]
       or type(operation.get("revision")) is not int or prior["revision"] >= operation["revision"]
       or operation.get("expected_previous_operation_id") not in (None, prior["operation_id"])
-      or not isinstance(pointer.get("plan_cid"), str) or not pointer["plan_cid"] or snapshot.get("plan_cid") != pointer["plan_cid"]
+      or not isinstance(snapshot.get("plan_cid"), str) or not snapshot["plan_cid"]
+      or ("plan_cid" in pointer and pointer["plan_cid"] != snapshot["plan_cid"])
       or not isinstance(pointer.get("pipeline_cid"), str) or not pointer["pipeline_cid"]
       or snapshot.get("kind") not in ("create", "update") or snapshot.get("outcome") != "succeeded"
       or snapshot.get("phase") != "completed"):

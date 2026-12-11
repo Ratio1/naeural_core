@@ -11,6 +11,7 @@ from unittest.mock import patch
 from eth_utils import keccak
 from ratio1 import Logger
 from ratio1.bc import DefaultBlockEngine
+from ratio1.const.base import BCct
 from web3 import Web3
 
 from naeural_core.business import deployment_evidence as evidence
@@ -169,13 +170,15 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     self.manager.keep_good_stream = lambda config: config
     self.manager._save_stream_config = lambda config: None
 
-  def legacy_replacement(self, historical_node):
+  def legacy_replacement(self, historical_node, *, legacy_pointer=False):
     """Journal an old tracked placement and supply signed evidence for a new revision.
 
     Parameters
     ----------
     historical_node : str
       Receiving key of the prior tracked attempt.
+    legacy_pointer : bool, optional
+      Use the original signed pointer fields and signature envelope from November 2.
 
     Returns
     -------
@@ -203,8 +206,16 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
                     coordinator=self.previous.address, network=self.worker.evm_network, nodes=[historical_node],
                     instances={historical_node: [["NATIVE_FIXTURE", "one"]]}, plan_cid="plan",
                     operation_id=metadata["operation_id"], updated_at=1001, phase="completed", outcome="succeeded")
+    if legacy_pointer:
+      # The original writer's public pointer lacked plan_cid and the versioned signing marker.
+      del pointer["plan_cid"]
+      for record in (pointer, snapshot):
+        record[BCct.SIGN_CANON_V] = self.previous.SIGN_CANON_V_LEGACY
     self.previous.sign(pointer, add_data=True, use_digest=True)
     self.previous.sign(snapshot, add_data=True, use_digest=True)
+    if legacy_pointer:
+      for record in (pointer, snapshot):
+        del record[BCct.SIGN_CANON_V]  # The v1 algorithm does not hash the marker.
     replacement[OPERATION_KEY]["predecessor"] = dict(pointer=pointer, operation=snapshot, node_addr=historical_node)
     return key, replacement
 
@@ -312,6 +323,34 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
       self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
     self.assertNotIn("job_id", self.service.records[key])
     self.assertTrue(self.service.records[key]["active"])
+
+  def test_original_pointer_uses_the_plan_in_the_signed_published_operation(self):
+    """Use the November 2 pointer shape through ordinary replacement dispatch.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Accept the signed old shape while refusing absent or contradictory plan provenance.
+
+    Examples
+    --------
+    >>> case.test_original_pointer_uses_the_plan_in_the_signed_published_operation()  # doctest: +SKIP
+    """
+    key, incoming = self.legacy_replacement(self.worker.address, legacy_pointer=True)
+    for member, value in (("operation", None), ("pointer", None), ("pointer", "conflicting-plan")):
+      with self.subTest(member=member, value=value):
+        command = deepcopy(incoming)
+        record = command[OPERATION_KEY]["predecessor"][member]
+        record["plan_cid"] = value
+        self.previous.sign(record, add_data=True, use_digest=True)
+        self.assertEqual(self.deliver(command, self.oracle)[self.name], {})
+        self.assertNotIn("job_id", self.service.records[key])
+    self.assertEqual(self.deliver(incoming, self.oracle)[self.name][OPERATION_KEY]["revision"], 15)
+    self.assertEqual(self.service.records[key]["job_id"], self.job)
 
   def test_relinked_slot_requires_independent_chain_evidence_and_original_local_key(self):
     """Bind only the receiving current key proved to have inherited the original local slot.
@@ -445,7 +484,7 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     self.assertEqual((report["status"], report["instances"], report["stop_disposition"]), ("stopped", [], NEVER_STARTED))
 
   def test_historical_query_classifies_only_the_pristine_abort(self):
-    """Recover an untouched stateless abort and refuse indistinguishable earlier empty admissions.
+    """Recover an untouched stateless abort across clock skew and terminal snapshot rotation.
 
     Parameters
     ----------
@@ -465,12 +504,15 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     current = self.command(14, self.oracle, "6", STATELESS_REPLACEMENT_START)
     operation = current[OPERATION_KEY]
     target = self.worker.address
+    events = [{"phase": "stateless_v1_stopping_failed_rollout", "time": 20, "sequence": 15},
+              {"phase": "completed", "time": 30, "sequence": 17},
+              {"phase": "completed", "time": 60, "sequence": 30}]
     scope = dict(job_id=self.job, app_id=self.name, target_revision=14, kind="update", network=self.worker.evm_network,
                  operation_id=operation["operation_id"], coordinator=self.oracle.address, nodes=[target],
                  dispatched_nodes=[target], instances={target: [["NATIVE_FIXTURE", "one"]]}, phase="completed", outcome="failed",
                  mutation="stateless_replacement_v1", blocked_phase="stopping_failed_rollout",
-                 error={"code": "BLOCKED_OPERATION_ENDED"}, updated_at=30,
-                 events=[{"phase": "stateless_v1_stopping_failed_rollout", "time": 20}])
+                 error={"code": "BLOCKED_OPERATION_ENDED"}, updated_at=59.999, sequence=30,
+                 unconfirmed_nodes=[target], events=events)
     self.oracle.sign(scope, add_data=True, use_digest=True)
     query = {"NAME": self.name, OPERATION_KEY: dict(operation, action=STATELESS_ABORT_QUERY, terminal_operation=scope, node_addr=target)}
     self.handler(prior)
@@ -480,21 +522,39 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     self.service.admit(stop, self.oracle.address, True)  # Exercise the historical behavior before scoped STOP support.
     key = self.service.key(operation)
     row = self.service.records[key]
-    row["updated_at"] = 10  # A generic zero-instance start could have created this row before STOP dispatch.
+    row["updated_at"] = 19.999  # The worker may be behind the coordinator when the STOP is delivered.
+    row["active"] = True  # An empty active/stopped legacy row cannot supply the private pristine abort evidence.
+    row["status"] = "stopped"
     self.deliver(query, self.oracle)
     self.assertNotIn("stop_disposition", row)
     writes = []
     self.service.publish(lambda _key, report, **_: writes.append(report) or True, self.worker.sign)
     self.assertTrue(all(report["operation_id"] != operation["operation_id"] for report in writes))
-    row["updated_at"] = 25
+    row["active"] = False
+    row["status"] = "stopping"
     row["retired_operation_id"] = "synthetic-retirement"
     self.deliver(query, self.oracle)
     self.assertNotIn("stop_disposition", row)
     del row["retired_operation_id"]
-    wrong_scope = deepcopy(query)
-    wrong_scope[OPERATION_KEY]["terminal_operation"]["dispatched_nodes"] = [self.old_worker.address]
-    self.oracle.sign(wrong_scope[OPERATION_KEY]["terminal_operation"], add_data=True, use_digest=True)
-    self.deliver(wrong_scope, self.oracle)
-    self.assertNotIn("stop_disposition", self.service.records[key])
+    # A previous delivery or an exact surviving config contradicts a pristine restored row.
+    with patch.dict(self.service._delivery_receipts, {key: {"ready": [1, 21, "digest"]}}):
+      self.deliver(query, self.oracle)
+      self.assertNotIn("stop_disposition", row)
+    with patch.dict(self.manager.dct_config_streams, {self.name: current}):
+      self.deliver(query, self.oracle)
+      self.assertNotIn("stop_disposition", row)
+    for field, value in (("dispatched_nodes", [self.old_worker.address]), ("unconfirmed_nodes", [self.old_worker.address]),
+                         ("mutation", None), ("events", events[1:]), ("events", events[:1]),
+                         ("events", [events[1], events[0], events[2]]), ("sequence", 16),
+                         ("events", [events[0], dict(events[1], time=19), events[2]]),
+                         ("events", [events[0], dict(phase="waiting_for_readiness", time=21, sequence=16), *events[1:]]),
+                         ("events", [events[0], events[1], dict(events[2], phase="waiting_for_readiness")])):
+      with self.subTest(field=field, value=value):
+        wrong_scope = deepcopy(query)
+        modified = wrong_scope[OPERATION_KEY]["terminal_operation"]
+        modified[field] = value
+        self.oracle.sign(modified, add_data=True, use_digest=True)
+        self.deliver(wrong_scope, self.oracle)
+        self.assertNotIn("stop_disposition", self.service.records[key])
     self.assertEqual(self.deliver(query, self.oracle)[self.name], prior)
     self.assertEqual(self.service.records[key]["stop_disposition"], NEVER_STARTED)

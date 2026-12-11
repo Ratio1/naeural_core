@@ -2,9 +2,12 @@
 
 import hashlib
 import tempfile
+import time
 import unittest
+from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -307,17 +310,17 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
 
       Returns
       -------
-      frozenset
-        Otherwise valid component identities returned by verification.
+      tuple
+        Otherwise valid component identities and no relink returned by verification.
 
       Examples
       --------
       >>> occupants_changed()
-      frozenset({('NATIVE_FIXTURE', 'one')})
+      (frozenset({('NATIVE_FIXTURE', 'one')}), None)
       """
       with self.service.lock:
         self.service.records[key]["revision"] = 16  # A newer identity appears before final fsync.
-      return frozenset({("NATIVE_FIXTURE", "one")})
+      return frozenset({("NATIVE_FIXTURE", "one")}), None
 
     with patch.dict(self.manager.update_config_stream.__globals__, verify_predecessor=occupants_changed):
       self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
@@ -371,17 +374,100 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     key, incoming = self.legacy_replacement(self.old_worker.address)
     locator = {"tx_hash": "0x" + "00" * 32, "publication_block": 100}
     incoming[OPERATION_KEY]["predecessor"]["relink"] = locator
-    with patch.object(evidence, "verify_relink", return_value=False) as check:
+    with patch.object(evidence, "verify_relink", return_value=None) as check, patch.object(evidence, "RELINK_RETRY_SECONDS", 0):
       self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
+      self.join_relink_verifier()
       check.assert_called_once()
-    with patch.object(evidence, "verify_relink", return_value=True) as check:
+    with patch.object(evidence, "verify_relink", side_effect=lambda *args: time.monotonic()) as check:
       self.service.records[key]["node_addr"] = self.worker.address
       self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
       check.assert_not_called()  # This signature says the current worker was absent from the original roster.
       self.service.records[key]["node_addr"] = self.old_worker.address
+      self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})  # A lookup alone cannot admit a config.
+      self.join_relink_verifier()
       self.assertEqual(self.deliver(incoming, self.oracle)[self.name][OPERATION_KEY]["revision"], 15)
       check.assert_called_once_with(self.worker, self.old_worker.eth_address.lower(), self.worker.eth_address.lower(),
-                                    locator, 1001, self.job, self.owner)
+                                    locator["tx_hash"], locator["publication_block"], 1001, self.job, self.owner)
+
+  def join_relink_verifier(self):
+    """Wait for the test worker's single leased proof task to finish.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The serialized path can now read the completed result on a resend.
+
+    Examples
+    --------
+    >>> case.join_relink_verifier()  # doctest: +SKIP
+    """
+    thread = self.manager._relink_verification._inflight[2]
+    thread.join(timeout=3)
+    self.assertFalse(thread.is_alive())
+
+  def test_relink_defers_cold_registry_and_a_stop_fences_the_result(self):
+    """Keep the command path available while checking authorization and fence a canceled proof.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Duplicate starts share one RPC lease, the STOP is durable and no replay changes the predecessor.
+
+    Examples
+    --------
+    >>> case.test_relink_defers_cold_registry_and_a_stop_fences_the_result()  # doctest: +SKIP
+    """
+    key, incoming = self.legacy_replacement(self.old_worker.address)
+    incoming[OPERATION_KEY]["predecessor"]["relink"] = {"tx_hash": "0x" + "00" * 32, "publication_block": 100}
+    started, release = Event(), Event()
+
+    def registry():
+      """Block the synthetic registry while the main test sends other commands.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      list
+        The registered test oracle once the caller releases the provider.
+
+      Examples
+      --------
+      >>> registry()  # doctest: +SKIP
+      """
+      started.set()
+      if not release.wait(3):
+        raise TimeoutError("synthetic registry remained blocked")
+      return [self.oracle.eth_address]
+
+    self.manager.owner.bc.get_eth_oracles = registry
+    with patch.object(evidence, "verify_relink", side_effect=lambda *args: time.monotonic()) as check:
+      self.deliver(incoming, self.oracle)
+      try:
+        self.assertTrue(started.wait(1))
+        for _ in range(3):
+          self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
+        check.assert_not_called()  # There was only one registry read in flight ahead of the chain proof.
+        stop = {"NAME": self.name, OPERATION_KEY: dict(incoming[OPERATION_KEY], action="stop")}
+        self.deliver(stop, self.oracle)
+      finally:
+        release.set()
+        self.join_relink_verifier()
+      check.assert_called_once()
+      self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
+    self.assertTrue(self.service.records[key]["active"])
+    self.assertNotIn("job_id", self.service.records[key])
+    self.assertEqual(self.service.records[self.service.key(stop[OPERATION_KEY])]["stop_disposition"], NEVER_STARTED)
 
   def test_relink_checks_the_canonical_transaction_and_archived_license(self):
     """Use a deterministic SDK RPC fixture for independent license and transaction verification.
@@ -431,7 +517,8 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     paid = dict(activeNodes=[new], escrowOwner=self.owner)
     blockchain = SimpleNamespace(_get_web3_vars=lambda: chain, web3_get_node_info=lambda **_: current,
                                  web3_is_node_licensed=lambda **_: False, web3_get_job_details=lambda **_: paid)
-    verify = lambda: evidence.verify_relink(blockchain, old, new, locator, 1001, self.job, self.owner)
+    verify = lambda: evidence.verify_relink(blockchain, old, new, locator["tx_hash"], locator["publication_block"],
+                                          1001, self.job, self.owner)
     self.assertTrue(verify())
     for data, invalid in ((blocks["finalized"], {"number": 179}), (blocks[180], {"hash": b"\x72" * 32}),
                           (blocks[100], {"timestamp": 1002}), (current, {"licenseId": license_id + 1}),
@@ -443,6 +530,33 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
     logs.pop()
     archive[1] = license_id + 1
     self.assertFalse(verify())  # Matching current registration alone cannot supply historical ownership.
+
+  def test_relink_expiry_allows_normal_resend_and_caps_mutable_age(self):
+    """Measure proof deadlines against a deterministic clock and a delayed series of live reads.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      A relay at the ordinary cadence can use the proof after a delay in live reads.
+
+    Examples
+    --------
+    >>> case.test_relink_expiry_allows_normal_resend_and_caps_mutable_age()  # doctest: +SKIP
+    """
+    self.handler({})
+    bc = self.manager.owner.bc
+    network, worker = self.worker.evm_network, self.worker.address
+    for finished, expected in ((12, (27, True)), (22, (37, True)), (37, (40, True)), (40, (45, False))):
+      with self.subTest(finished=finished):
+        future = Future()
+        # All live-read durations are measured from tick 10, regardless of earlier archive latency.
+        with patch.object(evidence, "verify_relink", return_value=10), patch.object(evidence.time, "monotonic", return_value=finished):
+          evidence.WorkerRelinkVerification._check(future, self.worker, bc, self.oracle.address, network, worker, ())
+        self.assertEqual(future.result(), expected)
 
   def test_new_unseen_abort_fences_delay_and_retries_delivery(self):
     """Sign a durable never-started abort before a late start can reach an occupied name.

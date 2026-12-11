@@ -277,9 +277,21 @@ license at the block containing the signed publication time, the canonical
 finalized ND transaction's exact ordered same-license unlink and link, and the
 currently registered worker and paid slot. Missing archive history, split
 transactions, conflicting local state and incomplete proof leave admission
-blocked. The worker performs the remote checks outside admission, rechecks
-local state, and syncs the recovered job ID and new admission in a single
-journal write. The evidence itself is command-only.
+blocked.
+
+A worker handling a relink checks the live coordinator registry and the chain
+on one background reader. Duplicate starts share its work. A competing
+request can reserve the next turn for up to 15 seconds by resending. A
+temporary failure is eligible for another lookup after five seconds. The
+verifier keeps public chain identifiers and a digest of the authenticated
+command. The coordinator's ordinary resend can use a successful result once,
+within 15 seconds of completion and 30 seconds of the first mutable chain
+read. If the chain takes longer to establish current eligibility, the next
+resend needs a new check. The serialized command handler rechecks the exact
+legacy row, worker identity, network, revision,
+components and any recorded abort before syncing the recovered job ID and new
+admission in one journal write. A restart discards pending proofs. Starts for
+the original worker key continue to use the direct path.
 
 ## Exact container memory limits
 

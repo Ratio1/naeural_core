@@ -2,12 +2,21 @@
 
 import math
 import re
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import Future
 
 from eth_utils import keccak
 from ratio1.const.base import EVM_ABI_DATA
 
 
 STATELESS_MUTATIONS = ("stateless_replacement_v1", "failed_create_replacement_v1")
+RELINK_RESEND_SECONDS = 15  # Leave a successful result available for the coordinator's ten-second cadence.
+RELINK_MUTABLE_SECONDS = 30  # Cap the age of every mutable observation, including time spent waiting for later reads.
+RELINK_RETRY_SECONDS = 5  # A burst of resends after an RPC failure should start only one new lookup.
+RELINK_RESULT_LIMIT = 16  # Only short-lived proofs and retry times are retained.
+RELINK_WAITER_SECONDS = 15  # Protect one competing scope across its next ordinary resend.
 
 
 def signed_components(snapshot, node):
@@ -193,7 +202,7 @@ def _terminal_abort_history(report):
 
 
 def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
-  """Verify history anchored to the signer in the worker's own legacy journal.
+  """Verify signed history and extract any remote checks still required.
 
   Parameters
   ----------
@@ -206,8 +215,8 @@ def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
 
   Returns
   -------
-  frozenset or None
-    Verified historical component identities, or no proof.
+  tuple or None
+    Signed component identities and optional relink arguments. None rejects the history.
 
   Examples
   --------
@@ -242,14 +251,23 @@ def verify_predecessor(blockchain, binding, incoming, prior, node_addr):
   journal_eth = blockchain.node_address_to_eth_address(prior["node_addr"]).lower()
   if slots.get(historical_eth) != historical_node or journal_eth != historical_eth:
     return None  # Admission records the original receiving key. A restart does not rewrite it after a relink.
-  if historical_eth != current_eth and (current_eth in slots or not verify_relink(
-      blockchain, historical_eth, current_eth, binding["relink"], snapshot["updated_at"], job, snapshot["owner"])):
-    return None  # A different old slot cannot replace a worker already in the historical roster.
-  return signed_components(snapshot, historical_node)
+  components = signed_components(snapshot, historical_node)
+  if historical_eth == current_eth:
+    return components, None  # The receiving key already owns the signed slot.
+  if current_eth in slots or not isinstance(binding.get("relink"), dict):
+    return None  # A different old slot needs a locator and cannot replace a signed roster member.
+  locator = binding["relink"]
+  tx_hash, block = locator.get("tx_hash"), locator.get("publication_block")
+  published, owner = snapshot["updated_at"], snapshot["owner"]
+  if (not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash)
+      or type(block) is not int or block <= 0 or type(published) not in (int, float) or not math.isfinite(published)
+      or not re.fullmatch(r"0x[0-9a-fA-F]{40}", owner)):
+    return None  # Only bounded public chain locator fields can cross the asynchronous boundary.
+  return components, (historical_eth, current_eth, tx_hash, block, published, job, owner)
 
 
-def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_owner):
-  """Verify a canonical same-license relink against the worker's own chain provider.
+def verify_relink(blockchain, old, new, tx_hash, block, publication_time, job_id, job_owner):
+  """Verify a relink and return the time the mutable license checks began.
 
   The coordinator supplies a transaction hash and an archive block locator.
   The worker checks both locators against chain data and the signed prior timestamp.
@@ -260,8 +278,10 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
     Worker SDK engine connected to the configured chain.
   old, new : str
     Ethereum identities of the historical slot and this worker.
-  locator : dict
-    Untrusted transaction hash and historical publication block.
+  tx_hash : str
+    Untrusted relink transaction hash.
+  block : int
+    Untrusted historical publication block locator.
   publication_time : float
     Original coordinator's signed successful operation timestamp.
   job_id : int
@@ -271,19 +291,13 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
 
   Returns
   -------
-  bool
-    Whether the historical and current identities are independently bound.
+  float or None
+    Monotonic time of the first mutable read on success, or None if identity cannot be proved.
 
   Examples
   --------
-  >>> verify_relink(blockchain, old, new, locator, published, job, owner)  # doctest: +SKIP
-  True
+  >>> checked_at = verify_relink(blockchain, old, new, tx_hash, block, published, job, owner)  # doctest: +SKIP
   """
-  tx_hash, block = locator["tx_hash"], locator["publication_block"]
-  if (not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash)
-      or type(block) is not int or block <= 0 or type(publication_time) not in (int, float)
-      or not math.isfinite(publication_time)):
-    return False
   chain = blockchain._get_web3_vars()  # Use configured network contracts and the SDK provider's bounded RPC reads.
   web3 = chain.w3
   eth = web3.eth
@@ -291,11 +305,11 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
   relink_block = receipt["blockNumber"]
   if (receipt["status"] != 1 or bytes(receipt["transactionHash"]).hex() != tx_hash[2:].lower()
       or not block < relink_block <= eth.get_block("finalized")["number"]):
-    return False  # A pending transaction or a relink preceding signed publication cannot establish continuity.
+    return None  # A pending transaction or a relink preceding signed publication cannot establish continuity.
   published_at = eth.get_block(block)["timestamp"]
   following_at = eth.get_block(block + 1)["timestamp"]
   if not published_at <= publication_time < following_at or eth.get_block(relink_block)["hash"] != receipt["blockHash"]:
-    return False  # The provided archive block and receipt must describe the canonical chain.
+    return None  # The provided archive block and receipt must describe the canonical chain.
   old, new = web3.to_checksum_address(old), web3.to_checksum_address(new)
   nd = eth.contract(address=web3.to_checksum_address(chain.nd_contract_address), abi=EVM_ABI_DATA.ND_ABI)
   proxy = eth.contract(address=web3.to_checksum_address(chain.proxy_contract_address), abi=EVM_ABI_DATA.PROXY_ABI)
@@ -303,7 +317,7 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
   license_id, owner = historical[1], historical[2].lower()
   if (type(license_id) is not int or license_id <= 0 or historical[3].lower() != old.lower()
       or historical[9] is not False):
-    return False  # A historical key without a valid matching license cannot be assigned a current worker.
+    return None  # A historical key without a valid matching license cannot be assigned a current worker.
   events = {keccak(text=text): parser for text, parser in (
     ("UnlinkNode(address,uint256,address)", nd.events.UnlinkNode()),
     ("LinkNode(address,uint256,address)", nd.events.LinkNode()),
@@ -317,7 +331,7 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
     if bytes(topics[0]) == transfer_topic:
       # The ND SDK ABI lists protocol-specific events. Check the standard topic without trusting a supplied ABI.
       if len(topics) != 4 or int.from_bytes(topics[3], "big") == license_id:
-        return False
+        return None  # A transfer may break continuity for the historical license.
     event = events.get(bytes(topics[0]))
     if event is not None:
       args = event.process_log(log)["args"]  # Decode only canonical ND events in this finalized transaction.
@@ -325,15 +339,176 @@ def verify_relink(blockchain, old, new, locator, publication_time, job_id, job_o
         changes.append((log["logIndex"], event.event_name, args))
   changes.sort(key=lambda item: item[0])  # Require one ordered unlink/link pair, with no transfer of this license.
   if len(changes) != 2 or changes[0][0] >= changes[1][0] or [item[1] for item in changes] != ["UnlinkNode", "LinkNode"]:
-    return False
+    return None  # Multiple or unordered relinks are ambiguous.
   removed, linked = [item[2] for item in changes]
   if (removed["owner"].lower() != owner or linked["to"].lower() != owner
       or removed["oldNodeAddress"].lower() != old.lower() or linked["nodeAddress"].lower() != new.lower()):
-    return False
+    return None  # Both events must identify the proven license owner and worker keys.
+  checked_at = time.monotonic()  # Finality has no expiry here. Current job, license, and registry observations do.
   current = blockchain.web3_get_node_info(node_address=new, raise_if_issue=True)
   paid = blockchain.web3_get_job_details(job_id=job_id)
   active = {address.lower() for address in paid["activeNodes"]}
-  return (current["isValid"] is True and type(current["licenseId"]) is int and current["licenseId"] == license_id
-          and current["owner"].lower() == owner and current["nodeAddress"].lower() == new.lower()
-          and blockchain.web3_is_node_licensed(address=old) is False
-          and paid["escrowOwner"].lower() == job_owner.lower() and len(active & {old.lower(), new.lower()}) == 1)
+  if (current["isValid"] is True and type(current["licenseId"]) is int and current["licenseId"] == license_id
+      and current["owner"].lower() == owner and current["nodeAddress"].lower() == new.lower()
+      and blockchain.web3_is_node_licensed(address=old) is False
+      and paid["escrowOwner"].lower() == job_owner.lower() and len(active & {old.lower(), new.lower()}) == 1):
+    return checked_at
+  return None
+
+
+def coordinator_registered(bc, sender):
+  """Read whether a signed command sender belongs to the current oracle registry.
+
+  Parameters
+  ----------
+  bc : object
+    Worker blockchain wrapper providing the live registry.
+  sender : str
+    Authenticated sender's internal address.
+
+  Returns
+  -------
+  bool
+    Whether the sender is currently registered.
+
+  Examples
+  --------
+  >>> coordinator_registered(bc, sender)  # doctest: +SKIP
+  True
+  """
+  sender_eth = bc.node_address_to_eth_address(sender).lower()
+  return sender_eth in {address.lower() for address in bc.get_eth_oracles()}
+
+
+class WorkerRelinkVerification:
+  """Lease the worker's single relink verifier and pass results to authenticated resends.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  WorkerRelinkVerification
+    In-process verification state owned by the serial command dispatcher.
+
+  Examples
+  --------
+  >>> verification = WorkerRelinkVerification()
+  """
+
+  def __init__(self):
+    """Initialize an empty lease and result table.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> WorkerRelinkVerification()  # doctest: +SKIP
+    """
+    self._inflight = None  # One reader with no queued work, even while the provider is timing out.
+    self._waiting = None  # Reserve the next turn for one other scope without retaining its request.
+    self._results = OrderedDict()  # Scoped digest -> positive deadline or failure retry time.
+
+  def take(self, scope, blockchain, bc, sender, network, worker, relink):
+    """Consume a fresh result, or start one lookup on an available verifier.
+
+    Parameters
+    ----------
+    scope : tuple
+      Local predecessor and worker scope plus the digest of the authenticated command.
+    blockchain, bc : object
+      Worker SDK engine and its oracle registry wrapper.
+    sender, network, worker : str
+      Authenticated sender, chain name and receiving node identity.
+    relink : tuple or None
+      Verified request for independent relink evidence, or None when only registry auth is needed.
+
+    Returns
+    -------
+    float or None
+      Single-use monotonic authorization deadline. None leaves the command unapplied.
+
+    Examples
+    --------
+    >>> deadline = verification.take(scope, engine, bc, sender, network, worker, relink)  # doctest: +SKIP
+    """
+    now = time.monotonic()
+    if self._inflight is not None and not self._inflight[2].is_alive():
+      done_scope, future, _ = self._inflight
+      self._results[done_scope] = future.result()  # Thread exit guarantees the result is available.
+      self._inflight = None
+    for key, (expires_at, _) in list(self._results.items()):
+      if expires_at <= now:
+        del self._results[key]  # Prune stale authorization and expired failure delays alike.
+    if len(self._results) > RELINK_RESULT_LIMIT:
+      self._results.popitem(last=False)
+    if self._waiting is not None and self._waiting[1] <= now:
+      self._waiting = None  # An operation that stopped retrying cannot reserve the next turn indefinitely.
+    if scope in self._results:
+      expires_at, approved = self._results[scope]
+      if approved:
+        del self._results[scope]  # A successful verification can authorize only this one command admission.
+        return expires_at
+      return None  # The previous failure still owns the cooldown for this exact request.
+    if self._inflight is not None:
+      if self._inflight[0] != scope and (self._waiting is None or self._waiting[0] == scope):
+        self._waiting = (scope, now + RELINK_WAITER_SECONDS)
+      return None  # Let the coordinator resend when this worker can lease its verifier again.
+    if self._waiting is not None and self._waiting[0] != scope:
+      return None  # A fast failing proof cannot repeatedly take the reader ahead of a competing request.
+    future = Future()
+    thread = threading.Thread(target=self._check, args=(future, blockchain, bc, sender, network, worker, relink),
+                              name="deeploy-worker-relink", daemon=True)
+    thread.start()
+    self._waiting = None  # This command used its reserved turn, if it had one.
+    self._inflight = (scope, future, thread)
+    return None  # Commit requires a later authenticated command on the normal serialized path.
+
+  @staticmethod
+  def _check(future, blockchain, bc, sender, network, worker, relink):
+    """Resolve chain authorization without accessing any pipeline config or journal state.
+
+    Parameters
+    ----------
+    future : concurrent.futures.Future
+      Single-result handoff to the command dispatcher.
+    blockchain, bc : object
+      Worker SDK engine and its oracle registry wrapper.
+    sender, network, worker : str
+      Authenticated sender, chain name and receiving node identity.
+    relink : tuple or None
+      Independently checked transaction and job scope, if a relink is needed.
+
+    Returns
+    -------
+    None
+      Resolves the future with a positive expiry or a retry deadline.
+
+    Examples
+    --------
+    >>> WorkerRelinkVerification._check(future, engine, bc, sender, network, worker, relink)  # doctest: +SKIP
+    """
+    checked_at = None
+    try:
+      if blockchain.evm_network == network and blockchain.address == worker:
+        checked_at = time.monotonic()  # Also bound the registry-only path for an already journaled job.
+        if relink is not None:
+          checked_at = verify_relink(blockchain, *relink) if coordinator_registered(bc, sender) else None
+        if (checked_at is not None and (not coordinator_registered(bc, sender)
+            or blockchain.evm_network != network or blockchain.address != worker)):
+          checked_at = None  # The final registry read and current identity must agree with the operation.
+    except Exception:
+      checked_at = None  # An unavailable provider cannot authorize the command; a later resend can retry.
+    finally:
+      now = time.monotonic()
+      # Short waits stay short, and slow live reads can still leave time for the ordinary resend to arrive.
+      expires_at = min(checked_at + RELINK_MUTABLE_SECONDS, now + RELINK_RESEND_SECONDS) if checked_at is not None else now
+      approved = expires_at > now
+      future.set_result((expires_at if approved else now + RELINK_RETRY_SECONDS, approved))

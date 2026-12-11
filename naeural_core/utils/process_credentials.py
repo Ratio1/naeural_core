@@ -178,6 +178,33 @@ def _environment_contains_credential(value, secret):
   return re.search(r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])", value) is not None
 
 
+def remove_credential_aliases(environment, credentials):
+  """Remove copies of a known node credential from an app's environment.
+
+  Keep the app's own variables, including credentials scoped to that app.
+
+  Parameters
+  ----------
+  environment : dict
+    Environment selected for the app.
+  credentials : iterable of str
+    Nonempty credential literals held by the node.
+
+  Returns
+  -------
+  dict
+    Environment with values that contain a known node credential removed.
+
+  Examples
+  --------
+  >>> remove_credential_aliases({'ALIAS': 'prefix-example', 'MODE': 'local'}, ('example',))
+  {'MODE': 'local'}
+  """
+  literals = tuple(credentials)  # Match all node values consistently across the complete mapping.
+  return {key: value for key, value in environment.items()
+          if not any(_environment_contains_credential(str(value), secret) for secret in literals)}
+
+
 def _system_child_path(name):
   """Obtain an essential path independently of the environment being filtered.
 

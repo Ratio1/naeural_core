@@ -5,6 +5,7 @@ import subprocess
 import time
 
 from naeural_core.business.base import BasePluginExecutor
+from naeural_core.config.runtime_dauth_credentials import dauth_redaction_values
 from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin
 from naeural_core.business.mixins_libs.cloudflare_mixin import _CloudflareMixinPlugin
 from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
@@ -61,7 +62,7 @@ class BaseTunnelEnginePlugin(
     The original command remains available to the caller.
     """
     # Include names such as EE_MQTT which do not identify themselves by keyword.
-    return redact_command(command, os.environ)
+    return redact_command(command, os.environ, extra_values=dauth_redaction_values(getattr(self, 'global_shmem', None)))
 
   def _configured_token_for_launch(self, command):
     """Return the stdin credential for the generated Cloudflare command.
@@ -201,7 +202,7 @@ class BaseTunnelEnginePlugin(
       popen_kwargs = dict(
         args=command if token is None else shlex.split(command),
         shell=token is None,
-        env=child_environment(os.environ, extra_values=(token,)),
+        env=child_environment(os.environ, extra_values=(token, *dauth_redaction_values(getattr(self, 'global_shmem', None)))),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,  # this is important for real-time output

@@ -95,6 +95,7 @@ class ModelServingProcess(
                environment_variables=None,
                npy_shm_kwargs=None,
                comm_method=None,
+               r1fs_parameters=None,
                **kwargs
                ):
     self._done = False
@@ -102,6 +103,7 @@ class ModelServingProcess(
     self.inprocess = inprocess
     self._full_debug = full_debug
     self._environment_variables = environment_variables
+    self.__r1fs_parameters = r1fs_parameters or {}  # Only the serving-local engine consumes this spawn input.
     self.server_name = server_name
     
     # `predict_server_name` initially defaults to actual server and can be overwritten
@@ -254,7 +256,9 @@ class ModelServingProcess(
     if self.r1fs is None:
       self.r1fs = R1FSEngine(
         logger=self.log,
+        **getattr(self, '_ModelServingProcess__r1fs_parameters', {}),
       )
+      self.__r1fs_parameters = {}  # The local engine now owns the credential pair.
     return self.r1fs
 
   def _download_r1fs_artifact(self, url, model_file):

@@ -26,6 +26,9 @@ from naeural_core.main.orchestrator_mixins import (
 )
 from naeural_core.data import CaptureManager
 from naeural_core.config import ConfigManager
+from naeural_core.config.runtime_dauth_credentials import (
+  DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, get_dauth_credentials,
+)
 from naeural_core.config.runtime_secret_resolution import (
   RuntimeSecretResolutionError,
   build_capture_pipeline_config,
@@ -102,7 +105,7 @@ class Orchestrator(DecentrAIObject,
                    _OrchestratorUtils,
                    ):
 
-  def __init__(self, log : Logger, **kwargs):
+  def __init__(self, log : Logger, dauth_credentials=None, **kwargs):
     """Initialize orchestrator runtime state and manager placeholders.
 
     Sets every manager to None and creates the main-loop, runtime-secret and shutdown state before the base
@@ -116,6 +119,8 @@ class Orchestrator(DecentrAIObject,
     ----------
     log : Logger
       Runtime logger.
+    dauth_credentials : RuntimeDauthCredentials or None
+      Node credentials already taken from the environment, if startup constructed them.
     **kwargs
       Additional object initialization arguments.
 
@@ -166,7 +171,12 @@ class Orchestrator(DecentrAIObject,
 
     self._data_handler : MainLoopDataHandler = None
 
+    # Keep one holder for this node and pass consumers the existing runtime service reference.
     self._app_shmem = {}
+    if dauth_credentials is None and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS'):
+      dauth_credentials = RuntimeDauthCredentials()  # Support embedding the new node without the standard launcher.
+    if dauth_credentials is not None:
+      self._app_shmem[DAUTH_CREDENTIALS_KEY] = dauth_credentials
     self._app_monitor = None
     self._network_monitor = None
     self._last_checked_main_loop_iter = None
@@ -412,6 +422,8 @@ class Orchestrator(DecentrAIObject,
     tries = 0
     # Stays None when a stop was requested before the first round, so the checks after the loop still work.
     dct_env_output = None
+    # Older Edge issuer plugins still look for their provisioning in the environment.
+    credentials = get_dauth_credentials(getattr(self, '_app_shmem', None))
     # A stop requested during start-up (request_stop, called by the SIGTERM handler) ends the wait: no new
     # round starts, so a node that is asked to stop does not keep waiting for dAuth up to the time limit.
     while not done and (time() - start_ts) < CHECK_AND_COMPLETE_TIMEOUT and self._return_code is None:
@@ -420,6 +432,7 @@ class Orchestrator(DecentrAIObject,
       dct_env_output = self.blockchain_manager.dauth_autocomplete(
         dauth_endp=None,  # get automatically
         add_env=True,
+        private_credentials=credentials is not None,  # Enable private intake with the matching Edge consumers.
         debug=False,
         # Five tries in the first round; each later round sends at most two requests, so one failure that is
         # not "busy" (a refused connection, a status like 530) is retried once instead of ending dAuth for
@@ -429,7 +442,11 @@ class Orchestrator(DecentrAIObject,
         sender_alias=self.cfg_eeid,
       )
       if self.blockchain_manager.dauth_revoked_by is not None:
+        if credentials is not None:
+          credentials.accept({})  # A revoked identity must never retain its grant snapshot.
         self._rotate_revoked_node_key()
+      elif credentials is not None and dct_env_output:
+        credentials.accept(dct_env_output)  # Failed and busy requests preserve the previous accepted state.
       # Will be None in case of bad URL. In that case there is no need to reattempt it.
       done = (dct_env_output is None) or (isinstance(dct_env_output, dict) and len(dct_env_output) > 0)
 
@@ -461,7 +478,11 @@ class Orchestrator(DecentrAIObject,
              f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). Continuing with local environment...')
 
     if dct_env_output is not None and len(dct_env_output) > 0:
-      self.P(f'Reloading config due to dAuth modification of following env vars: {list(dct_env_output.keys())}')
+      # Show only operating keys that were actually installed into the process environment.
+      installed = set(dct_env_output)
+      if credentials is not None:
+        installed -= ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS
+      self.P(f'Reloading config due to dAuth modification of following env vars: {sorted(installed)}')
       self.log.reload_config()
       self.P("Config reloaded.")
     return

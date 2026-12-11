@@ -6,6 +6,7 @@ from naeural_core import constants as ct
 from naeural_core.data import CaptureManager
 from naeural_core.comm import CommunicationManager
 from naeural_core.config import ConfigManager
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials
 from naeural_core.serving import ServingManager
 from naeural_core.business import BusinessManager
 from naeural_core.io_formatters import IOFormatterManager
@@ -117,6 +118,7 @@ class _ManagersInitMixin(object):
     header = "Initializing serving manager ..."
     self.P(header, color='b', boxed=True)
 
+    credentials = get_dauth_credentials(self.app_shmem)
     self._serving_manager = ServingManager(
       log=self.log,
       shmem=self.app_shmem,
@@ -124,6 +126,8 @@ class _ManagersInitMixin(object):
       full_debug=self.cfg_serving_environment.get('FULL_DEBUG', False),
       log_timeouts_period=self.cfg_serving_environment.get('LOG_TIMEOUTS_PERIOD', 3600),
       owner=self,
+      # Each fresh worker gets its own pair from the current node generation.
+      r1fs_parameters_provider=credentials.r1fs_parameters if credentials is not None else None,
     )
 
     self.app_shmem["serving_manager"] = self._serving_manager
@@ -252,9 +256,11 @@ class _ManagersInitMixin(object):
   
   def _initialize_r1fs(self):
     try:
+      credentials = get_dauth_credentials(self.app_shmem)
       self._r1fs_engine = R1FSEngine(
         logger=self.log,
         debug=self.debug_r1fs,
+        **(credentials.r1fs_parameters() if credentials is not None else {}),  # Only R1FS gets its private pair.
       )
     except:
       raise ValueError("Failure in r1fs setup:\n{}".format(traceback.format_exc()))

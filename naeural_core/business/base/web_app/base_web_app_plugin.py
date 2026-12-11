@@ -1,9 +1,10 @@
 import os
 import shutil
 import subprocess
+from naeural_core.config.runtime_dauth_credentials import dauth_redaction_values
 from naeural_core.utils.process_credentials import (
   child_environment, configured_credential_env_names, configured_credential_values, launch_with_tunnel_token,
-  redact_command, redact_environment_value,
+  redact_command, redact_environment_value, remove_credential_aliases,
 )
 import tempfile
 import psutil
@@ -273,7 +274,9 @@ class BaseWebAppPlugin(
     precedence in the start environment.
     """
     # Keep the existing EE_ exclusion and also remove other credentials from inherited settings.
-    prepared_env = {key: value for key, value in child_environment(self.os_environ).items() if not key.startswith("EE_")}
+    dauth_values = dauth_redaction_values(getattr(self, 'global_shmem', None))
+    inherited_env = child_environment(self.os_environ, extra_values=dauth_values)
+    prepared_env = {key: value for key, value in inherited_env.items() if not key.startswith("EE_")}
 
     # add mandatory keys
     prepared_env["PWD"] = self.script_temp_dir
@@ -311,9 +314,10 @@ class BaseWebAppPlugin(
     additional_env_vars = self.get_additional_env_vars() or {}
     prepared_env.update(additional_env_vars)
 
-    self.prepared_env = prepared_env
+    # App-local overrides may contain aliases too. Retain the app's independently scoped inputs.
+    self.prepared_env = remove_credential_aliases(prepared_env, dauth_values)
 
-    return prepared_env
+    return self.prepared_env
 
   # process handling methods
   def __run_command(self, command, env=None, read_stdout=True, read_stderr=True):
@@ -379,9 +383,13 @@ class BaseWebAppPlugin(
       command_args[0] = connector
       # Preserve the remaining caller environment without mutating the app's own settings.
       env = dict(os.environ if env is None else env, PATH=node_path)
+    dauth_values = dauth_redaction_values(getattr(self, 'global_shmem', None))
     if token is not None or (command_args and self.os_path.basename(command_args[0]) == "cloudflared"):
       # The process retains routing settings while the managed token travels on stdin.
-      env = child_environment(os.environ if env is None else env, extra_values=(token,))
+      env = child_environment(os.environ if env is None else env, extra_values=(token, *dauth_values))
+    elif dauth_values:
+      # A restarted app can reuse an environment prepared before the latest grant arrived.
+      env = remove_credential_aliases(os.environ if env is None else env, dauth_values)
     # A generated managed tunnel gets its configured token on a one-use pipe.
     process = launch_with_tunnel_token(
       token,
@@ -425,7 +433,8 @@ class BaseWebAppPlugin(
     # Keep both app and node values when a confirmed credential name was overridden.
     prepared = self.prepared_env or {}
     # App-only credentials can be referenced by commands without a named secret option.
-    return redact_command(command, os.environ, extra_values=configured_credential_values(prepared))
+    dauth_values = dauth_redaction_values(getattr(self, 'global_shmem', None))
+    return redact_command(command, os.environ, extra_values=(*dauth_values, *configured_credential_values(prepared)))
 
   def __wait_for_command(self, process, timeout):
     process_finished = False
@@ -1567,6 +1576,7 @@ class BaseWebAppPlugin(
     # Keep both values if the app supplies a different credential under an inherited credential name.
     snapshot_credentials = set().union(*(configured_credential_values(scope)
                                          for scope in (os.environ, self.prepared_env, self.base_env)))
+    snapshot_credentials.update(dauth_redaction_values(getattr(self, 'global_shmem', None)))
     # Diagnostics can retain ordinary settings without persisting the real process environment.
     for filename, environment in ((".env", self.prepared_env), (".start_env_used", self.prepared_env),
                                   (".setup_env_used", self.base_env)):

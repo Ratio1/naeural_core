@@ -122,6 +122,7 @@ class ServingManager(Manager):
                log_timeouts_period=3600,
                monitor_each_k_inferences=10,
                monitor_callback=None,
+               r1fs_parameters_provider=None,
                **kwargs):
     """
     The main ServingManager
@@ -133,6 +134,8 @@ class ServingManager(Manager):
       
     full_debug : TYPE, optional
       show "extreme" debug info. The default is False.
+    r1fs_parameters_provider : callable or None, optional
+      Supplies R1FS constructor inputs for a newly starting worker.
             
       
     **kwargs : TYPE
@@ -165,6 +168,7 @@ class ServingManager(Manager):
 
     """
     self.shmem = shmem
+    self._r1fs_parameters_provider = r1fs_parameters_provider  # This stays in the manager process.
     # TODO: maybe add SharedMemoryManager to each serving process instance under category=ct.SHMEM.SERVING
     # however keep in mind that it will not work for simple dicts!!!
       
@@ -939,6 +943,9 @@ class ServingManager(Manager):
       npy_shm, npy_shm_kwargs, comm_method = self._create_serving_shm(
         server_name, inprocess, self.get_comm_method())
       self.log.stop_timer('create_server_shm_start()')
+      # Use the worker's existing spawn payload to carry only its R1FS constructor inputs.
+      provider = self._r1fs_parameters_provider
+      private_kwargs = {} if provider is None else {'r1fs_parameters': provider()}
       _server = _Class(
         server_name=server_name,
         comm_eng=comm_client,
@@ -951,6 +958,7 @@ class ServingManager(Manager):
         version=_version,
         npy_shm_kwargs=npy_shm_kwargs,
         comm_method=comm_method,
+        **private_kwargs,
       )
       self.log.stop_timer('create_server_new()')
 

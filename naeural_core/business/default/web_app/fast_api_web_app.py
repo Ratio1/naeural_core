@@ -103,6 +103,7 @@ class FastApiWebAppPlugin(BasePlugin):
   """
 
   CONFIG = _CONFIG
+  PHISHOPS_REDACTED_EXCEPTIONS = True
   
   @property
   def api_title(self):
@@ -1027,9 +1028,9 @@ class FastApiWebAppPlugin(BasePlugin):
 
     Notes
     -----
-    A solver that raises is answered with an error (status 500), and one red line names the endpoint, the solver
-    and the names of its keyword arguments, with the traceback. It never shows their values: an endpoint can put
-    request data, such as a token or a credential, in them. Before, the line printed the values.
+    A solver that raises is answered with an error (status 500). Ordinary instances retain the established red
+    diagnostic line with endpoint, solver, keyword-argument names and traceback. The private PhishOps draft
+    instance emits only bounded endpoint, solver and exception-type metadata. Neither path logs argument values.
 
     Examples
     --------
@@ -1049,12 +1050,19 @@ class FastApiWebAppPlugin(BasePlugin):
       if isinstance(profile, dict):
         self._profile_slice_end(profile)
     except Exception as exc:
-      # The names of the solver's keyword arguments, never their values (one can be a token or a credential).
-      self.P(
-        f'Exception occurred while processing postponed request for {endpoint_name} with method {method.__name__} '
-        f'and args:\n{list(kwargs)}\nException:\n{self.get_exception()}',
-        color='r'
-      )
+      if getattr(self, 'get_instance_id', lambda: None)() == 'phishops-email-drafts':
+        error_log = (
+          f'Exception occurred while processing postponed request for {endpoint_name} '
+          f'with method {method.__name__}. Exception: {type(exc).__name__}'
+        )
+      else:
+        # Preserve the established diagnostic detail for every other web app.
+        error_log = (
+          f'Exception occurred while processing postponed request for {endpoint_name} '
+          f'with method {method.__name__} and args:\n{list(kwargs)}\n'
+          f'Exception:\n{self.get_exception()}'
+        )
+      self.P(error_log, color='r')
       value = {
         'error': str(exc),
         'status_code': 500,
@@ -1106,10 +1114,9 @@ class FastApiWebAppPlugin(BasePlugin):
     Notes
     -----
     An endpoint that raises, or one that is not registered, is answered with an error (status 500, 404 for an
-    unknown endpoint), and one red line names the endpoint, the names of the arguments the request passed (the
-    endpoint's parameter names for the positional ones, then the keys of the keyword ones) and the traceback.
-    It never shows the argument values: an argument can be a token or a credential, such as an API key in a
-    payload. Before, the line printed the values.
+    unknown endpoint). Ordinary instances retain the established red diagnostic line with endpoint, argument
+    names and traceback. The private PhishOps draft instance emits only bounded method and exception-type
+    metadata. Neither path logs argument values.
 
     Examples
     --------
@@ -1158,12 +1165,21 @@ class FastApiWebAppPlugin(BasePlugin):
       if isinstance(profile, dict):
         self._profile_slice_end(profile)
     except Exception as exc:
-      # The names of the arguments the request passed, never their values (one can be a token or a credential): the
-      # endpoint's parameter names for the positional ones, then the keys of the keyword ones.
-      names = ([] if endpoint is None else list(inspect.signature(endpoint).parameters)[:len(args)]) + list(kwargs)
-      self.P("Exception occured while processing\n"
-             "Request: {}\nArgs: {}\nException:\n{}".format(
-                 method, names, self.get_exception()), color='r')
+      if getattr(self, 'get_instance_id', lambda: None)() == 'phishops-email-drafts':
+        error_log = (
+          f'Exception occurred while processing request {method}. '
+          f'Exception: {type(exc).__name__}'
+        )
+      else:
+        # Preserve the established diagnostic detail for every other web app.
+        names = ([] if endpoint is None else list(inspect.signature(endpoint).parameters)[:len(args)]) + list(kwargs)
+        error_log = (
+          "Exception occured while processing\n"
+          "Request: {}\nArgs: {}\nException:\n{}".format(
+            method, names, self.get_exception()
+          )
+        )
+      self.P(error_log, color='r')
       status_code = 500
       if isinstance(exc, ValueError) and "not found" in str(exc):
         status_code = 404

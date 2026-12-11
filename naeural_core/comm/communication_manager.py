@@ -13,6 +13,7 @@ import numpy as np
 
 from naeural_core import Logger
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import node_mqtt_parameters
 from naeural_core.bc import DefaultBlockEngine, VerifyMessage
 from naeural_core.local_libraries import _ConfigHandlerMixin
 from naeural_core.manager import Manager
@@ -236,7 +237,8 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       when HOST matches the primary allocated in EE_MQTT_HOST. Explicit HOSTS
       and unrelated local or custom broker configurations take precedence.
     """
-    config_instance = deepcopy(config_instance)
+    # Resolve the shared password reference on a private copy for the transport.
+    config_instance = node_mqtt_parameters(getattr(self, 'shmem', None), deepcopy(config_instance))
     if (
       "HOSTS" not in config_instance
       and "HOSTS" not in (self._environment_variables or {})

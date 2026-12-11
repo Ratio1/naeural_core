@@ -71,8 +71,11 @@ class Logger(
                BENCHMARKER=False,
                dct_bp_params=None,
                default_color='n',
+               deferred_env_keys=(),
                ):
 
+    # Set before the base logger reads the startup config, including reloads.
+    self._deferred_env_keys = frozenset(deferred_env_keys)
     super(Logger, self).__init__(
       lib_name=lib_name, lib_ver=lib_ver,
       config_file=config_file,

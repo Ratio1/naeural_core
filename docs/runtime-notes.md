@@ -197,6 +197,23 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
 
 ## Pipeline config and secrets
 
+- Private dAuth startup credentials are enabled by the matching Edge issuer and
+  admin tunnel mappings. The node captures the ten stock credentials from local
+  provisioning before loading startup config and replaces that bootstrap set with
+  each accepted reply. An omitted Git update grant can use the configured local
+  token. Failed requests keep the last accepted snapshot. An older Edge build
+  continues to use its existing environment readers.
+- The saved MQTT, updater and admin tunnel config retains credential references.
+  Stock transports resolve them when connecting, and the managed tunnel writes
+  the token through its existing stdin pipe. A serving worker receives only its
+  two R1FS grant inputs across spawn when it initializes a local engine. The
+  manager preserves the serving extension constructor contract and drops its
+  temporary credential copy after spawn. Kubo still owns its protected
+  `swarm.key` file. No change to the signed grants is needed during a mixed rollout.
+- After rotation, a process-local fingerprint can recognize a retired credential
+  embedded in ordinary environment values or diagnostic text. The fingerprint
+  has no authorization or re-serving role. The redactors preserve independently
+  safe `PATH` and `HOME` defaults when short credentials overlap path components.
 - Pipelines in ConfigManager, `_current_dct_config_streams`, persistence and `get_pipelines_view`
   are canonical and redacted. Only BusinessManager receives `_runtime_dct_config_streams`, where
   `$EE_*` references and dAuth placeholders are resolved in memory. CaptureManager gets only

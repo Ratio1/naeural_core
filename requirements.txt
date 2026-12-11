@@ -8,7 +8,7 @@ bitsandbytes==0.43.1
 #
 kmonitor 
 # Use the SDK release that supplies the bounded R1FS read path and oracle registry recovery diagnostics.
-ratio1>=3.5.74
+ratio1>=3.5.77
 decentra-vision 
 python-telegram-bot
 protobuf==5.28.3

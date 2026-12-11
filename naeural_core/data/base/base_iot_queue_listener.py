@@ -4,6 +4,7 @@ import json
 from collections import deque
 
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import node_mqtt_parameters
 from naeural_core.data.base.base_plugin_dct import DataCaptureThread
 from naeural_core.io_formatters.io_formatter_manager import IOFormatterManager
 from naeural_core.comm import AMQPWrapper, MQTTWrapper
@@ -257,6 +258,10 @@ class BaseIoTQueueListenerDataCapture(DataCaptureThread):
       # The dAuth broker candidates, as the node's communicators get them: with the primary alone this
       # listener stayed on a broker that was down while they had moved on.
       self._comm_config["HOSTS"] = runtime["EE_MQTT_HOSTS"]
+
+    if self._conn_type == 'mqtt':
+      # Apply the node password after stream overrides have selected the transport parameters.
+      self._comm_config = node_mqtt_parameters(self.shmem, self._comm_config)
 
     # never log the broker credentials in plaintext
     log_config = dict(self._comm_config)

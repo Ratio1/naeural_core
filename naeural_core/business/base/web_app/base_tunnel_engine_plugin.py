@@ -5,9 +5,12 @@ import subprocess
 import time
 
 from naeural_core.business.base import BasePluginExecutor
+from naeural_core.config.runtime_dauth_credentials import dauth_redaction_values
 from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin
 from naeural_core.business.mixins_libs.cloudflare_mixin import _CloudflareMixinPlugin
-from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
+from naeural_core.utils.process_credentials import (
+  child_environment, launch_with_tunnel_token, redact_command, redact_credential_output,
+)
 
 
 _CONFIG = {
@@ -61,7 +64,7 @@ class BaseTunnelEnginePlugin(
     The original command remains available to the caller.
     """
     # Include names such as EE_MQTT which do not identify themselves by keyword.
-    return redact_command(command, os.environ)
+    return redact_command(command, os.environ, extra_values=dauth_redaction_values(getattr(self, 'global_shmem', None)))
 
   def _configured_token_for_launch(self, command):
     """Return the stdin credential for the generated Cloudflare command.
@@ -95,6 +98,27 @@ class BaseTunnelEnginePlugin(
       # The launcher sends this value on the pipe without including it in the command.
       return self.get_cloudflare_token()
     return None
+
+  def _redact_dauth_output(self, output):
+    """Mask node dAuth credentials when forwarding child output.
+
+    Parameters
+    ----------
+    output : str
+      Text read from a child process.
+
+    Returns
+    -------
+    str
+      Output with live and retired credentials redacted.
+
+    Examples
+    --------
+    >>> plugin._redact_dauth_output('ordinary status')  # doctest: +SKIP
+    'ordinary status'
+    """
+    known = dauth_redaction_values(getattr(self, 'global_shmem', None))
+    return redact_credential_output(output, known)
 
   def use_cloudflare(self):
     """
@@ -201,7 +225,7 @@ class BaseTunnelEnginePlugin(
       popen_kwargs = dict(
         args=command if token is None else shlex.split(command),
         shell=token is None,
-        env=child_environment(os.environ, extra_values=(token,)),
+        env=child_environment(os.environ, extra_values=(token, *dauth_redaction_values(getattr(self, 'global_shmem', None)))),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,  # this is important for real-time output
@@ -402,7 +426,7 @@ class BaseTunnelEnginePlugin(
           # Read any remaining logs
           logs = logs_reader.get_next_characters()
           if len(logs) > 0:
-            self.on_log_handler(logs)
+            self.on_log_handler(self._redact_dauth_output(logs))  # The final drain can still contain a retired alias.
         except Exception as exc:
           reader_stopped = False
           result = False
@@ -421,7 +445,7 @@ class BaseTunnelEnginePlugin(
           # Read any remaining error logs
           err_logs = err_logs_reader.get_next_characters()
           if len(err_logs) > 0:
-            self.P(f"[stderr][tunnel]: {err_logs}")
+            self.P(f"[stderr][tunnel]: {self._redact_dauth_output(err_logs)}")
         except Exception as exc:
           reader_stopped = False
           result = False
@@ -440,7 +464,7 @@ class BaseTunnelEnginePlugin(
       if logs_reader is not None:
         logs = logs_reader.get_next_characters()
         if len(logs) > 0:
-          self.on_log_handler(logs)
+          self.on_log_handler(self._redact_dauth_output(logs))
       # end if logs_reader
 
     if hasattr(self, 'dct_err_logs_reader') and 'tunnel' in self.dct_err_logs_reader:
@@ -448,7 +472,7 @@ class BaseTunnelEnginePlugin(
       if err_logs_reader is not None:
         err_logs = err_logs_reader.get_next_characters()
         if len(err_logs) > 0:
-          self.P(f"[stderr][tunnel]: {err_logs}")
+          self.P(f"[stderr][tunnel]: {self._redact_dauth_output(err_logs)}")
       # end if err_logs_reader
     return
 

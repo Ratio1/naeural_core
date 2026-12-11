@@ -1,0 +1,240 @@
+"""Regressions for scoped dAuth startup credentials and node rotation."""
+
+import base64
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin
+from naeural_core.business.base.web_app.base_web_app_plugin import BaseWebAppPlugin
+from naeural_core.config.runtime_dauth_credentials import (
+  DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, dauth_redaction_values, node_mqtt_parameters,
+)
+from naeural_core.serving.base.base_serving_process import ModelServingProcess
+from naeural_core.utils.process_credentials import (
+  child_environment, redact_command, redact_environment_value, remove_credential_aliases,
+)
+
+
+class TestRuntimeDauthCredentials(unittest.TestCase):
+  """Check credential custody across local bootstrap and new grant generations."""
+
+  def test_refresh_replaces_remote_grants_with_only_optional_git_fallback(self):
+    """A fresh worker role clears oracle grants, including locally provisioned fallback."""
+    cloudflare_key = 'EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER'
+    with patch.dict(os.environ, {'EE_GITVER': 'local-git', 'EE_MQTT': 'local-mqtt', cloudflare_key: 'local-tunnel'}, clear=True):
+      holder = RuntimeDauthCredentials()
+      self.assertEqual(holder.get(cloudflare_key), 'local-tunnel')
+      self.assertFalse(os.environ)  # Only the explicitly provisioned stock inputs were present.
+      holder.accept({'EE_SUPERVISOR': True, 'EE_MQTT': 'remote-mqtt', cloudflare_key: 'remote-tunnel'})
+      self.assertEqual(holder.snapshot(('EE_MQTT', cloudflare_key)), {
+        'EE_MQTT': 'remote-mqtt', cloudflare_key: 'remote-tunnel',
+      })
+      holder.accept({'EE_SUPERVISOR': False, 'EE_MQTT': None, cloudflare_key: 'unentitled-tunnel'})
+      self.assertEqual(holder.snapshot(('EE_MQTT', cloudflare_key, 'EE_GITVER')), {'EE_GITVER': 'local-git'})
+      self.assertEqual(RuntimeDauthCredentials().snapshot(('EE_GITVER',)), {})  # A separate node sees no prior values.
+
+  def test_mqtt_reference_stays_out_of_shared_config_and_is_broker_scoped(self):
+    """Resolve only in the transport copy, and reject a broker or account mismatch."""
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept({'EE_MQTT_HOST': 'broker', 'EE_MQTT_PORT': 8883, 'EE_MQTT_USER': 'account', 'EE_MQTT': 'canary'})
+      shmem = {DAUTH_CREDENTIALS_KEY: holder}
+      params = {'HOST': 'broker', 'PORT': '8883', 'USER': 'account', 'PASS': '$EE_MQTT'}
+      self.assertEqual(node_mqtt_parameters(shmem, params)['PASS'], 'canary')
+      self.assertEqual(params['PASS'], '$EE_MQTT')
+      with self.assertRaisesRegex(ValueError, 'unavailable for this broker'):
+        node_mqtt_parameters(shmem, {**params, 'HOST': 'other-broker'})
+      self.assertEqual(remove_credential_aliases({'ALIAS': 'prefix-canary', 'MODE': 'local'},
+                                                 dauth_redaction_values(shmem)), {'MODE': 'local'})
+
+  def test_r1fs_arguments_are_fresh_and_include_no_other_grants(self):
+    """Pass only the swarm key and decoded relay credentials to a serving worker."""
+    relay = base64.b64encode(b'relay-user:relay-pass').decode()
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept({'EE_MQTT': 'broker-pass', 'EE_SWARM_KEY_CONTENT_BASE64': 'swarm', 'EE_IPFS_API_KEY_BASE64': relay})
+      self.assertEqual(holder.r1fs_parameters(), {
+        'base64_swarm_key': 'swarm', 'ipfs_api_key_username': 'relay-user', 'ipfs_api_key_password': 'relay-pass',
+      })
+      holder.accept({'EE_IPFS_API_KEY_BASE64': ':'})
+      self.assertEqual(holder.r1fs_parameters(), {
+        'base64_swarm_key': '', 'ipfs_api_key_username': '', 'ipfs_api_key_password': '',
+      })
+
+  def test_retired_literals_redact_aliases_without_remaining_grants(self):
+    """Keep old and decoded values recognizable after repeated rotations.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_retired_literals_redact_aliases_without_remaining_grants').run()
+    <unittest.result.TestResult run=1 errors=0 failures=0>
+    """
+    tunnel_key = 'EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER'
+    relay_key = base64.b64encode(b'user:private-relay-secret').decode()
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      initial = {tunnel_key: 'private-tunnel-secret', 'EE_SUPERVISOR': True, 'EE_IPFS_API_KEY_BASE64': relay_key}
+      holder.accept(initial)
+      holder.accept(initial)  # Identical replies must not add another retired generation.
+      for generation in range(24):
+        holder.accept({'EE_MQTT': f'other-generation-{generation:02d}', 'EE_SUPERVISOR': False})
+      self.assertEqual(holder.snapshot((tunnel_key, 'EE_IPFS_API_KEY_BASE64')), {})
+      known = holder.redaction_values()
+      self.assertNotIn('private-tunnel-secret', known)  # The redactor holds a fingerprint rather than plaintext.
+      aliases = {'UNRELATED': 'local', 'LEGACY': 'prefix-private-tunnel-secret', 'RELAY': 'private-relay-secret'}
+      self.assertEqual(child_environment(aliases, extra_values=known), {'UNRELATED': 'local'})
+      self.assertEqual(remove_credential_aliases(aliases, known), {'UNRELATED': 'local'})
+      self.assertNotIn('private-relay-secret', redact_environment_value(aliases['RELAY'], known))
+      self.assertNotIn('private-tunnel-secret', redact_command(['tool', aliases['LEGACY']], {}, known)[1])
+
+  def test_short_retired_value_preserves_independent_essential_paths(self):
+    """Keep ordinary PATH and HOME when a short credential overlaps the path.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_short_retired_value_preserves_independent_essential_paths').run()
+    <unittest.result.TestResult run=1 errors=0 failures=0>
+    """
+    paths = {'PATH': '/usr/bin', 'HOME': '/public/bin'}
+    with patch.dict(os.environ, clear=True), patch('naeural_core.utils.process_credentials._system_child_path', paths.get):
+      holder = RuntimeDauthCredentials()
+      holder.accept({'EE_MQTT': 'bin'})
+      holder.accept({})  # A verified role reduction retains no usable password.
+      known = holder.redaction_values()
+      self.assertEqual(remove_credential_aliases({**paths, 'ALIAS': 'prefix-bin'}, known), paths)
+      self.assertEqual(child_environment({**paths, 'ALIAS': 'prefix-bin'}, extra_values=known), paths)
+      self.assertEqual(redact_environment_value(paths['HOME'], known, name='HOME'), paths['HOME'])
+
+  def test_concurrent_refresh_masks_prior_values_in_shutdown_log_drains(self):
+    """Keep every replaced generation out of final stdout and stderr logs.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_concurrent_refresh_masks_prior_values_in_shutdown_log_drains').debug()
+    """
+    secrets = ('startup-password', 'first-rotation', 'second-rotation')
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept({'EE_MQTT': secrets[0]})
+      barrier = Barrier(2)
+
+      def refresh(secret):
+        barrier.wait(timeout=3)  # Make both replacements contend for the same holder.
+        holder.accept({'EE_MQTT': secret})
+
+      with ThreadPoolExecutor(max_workers=2) as workers:
+        list(workers.map(refresh, secrets[1:]))
+      self.assertIn(holder.get('EE_MQTT'), secrets[1:])
+      self.assertNotIn(secrets[0], holder.snapshot(('EE_MQTT',)).values())
+      output = 'kept status ' + ' '.join(f'prefix-{value}' for value in secrets)
+      reader = Mock()
+      reader.stop.return_value = True
+      reader.get_next_characters.return_value = output
+      component = SimpleNamespace(global_shmem={DAUTH_CREDENTIALS_KEY: holder}, dct_logs_reader={'tunnel': reader},
+                                  dct_err_logs_reader={'tunnel': reader}, logs=[], err_logs=[], P=Mock(),
+                                  on_log_handler=Mock())
+      component._redact_dauth_output = MethodType(BaseTunnelEnginePlugin._redact_dauth_output, component)
+      BaseWebAppPlugin._BaseWebAppPlugin__maybe_print_key_logs(component, 'tunnel')
+      self.assertTrue(BaseTunnelEnginePlugin._cleanup_tunnel_log_readers(component))
+      for record in (str(component.P.call_args_list), str(component.on_log_handler.call_args_list),
+                     str(component.logs), str(component.err_logs)):
+        self.assertIn('kept status', record)
+        for value in secrets:
+          self.assertNotIn(value, record)
+
+
+class TestServingR1fsCredentials(unittest.TestCase):
+  """Exercise the worker bootstrap capability with a disposable R1FS constructor."""
+
+  def test_worker_staging_is_cleared_on_success_and_failure(self):
+    """Stage only during start, then consume before entering the child engine.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestServingR1fsCredentials('test_worker_staging_is_cleared_on_success_and_failure').run()
+    <unittest.result.TestResult run=1 errors=0 failures=0>
+    """
+    worker = ModelServingProcess.__new__(ModelServingProcess)
+    worker.log, worker.r1fs = object(), None
+    worker._is_vpn_implementation = Mock(return_value=False)
+    params = {'base64_swarm_key': 'synthetic-swarm'}
+    provider = Mock(return_value=params)
+    worker.start = Mock(side_effect=lambda: self.assertEqual(worker._startup_r1fs_parameters, params))
+    worker._start_with_r1fs_credentials(provider)
+    self.assertFalse(hasattr(worker, '_startup_r1fs_parameters'))
+    worker.start = Mock(side_effect=RuntimeError('spawn failed'))
+    with self.assertRaisesRegex(RuntimeError, 'spawn failed'):
+      worker._start_with_r1fs_credentials(provider)
+    self.assertFalse(hasattr(worker, '_startup_r1fs_parameters'))
+
+    worker._startup_r1fs_parameters = params  # Simulate the worker's distinct deserialized copy.
+    with patch('naeural_core.serving.base.base_serving_process.R1FSEngine') as engine:
+      self.assertIsNotNone(worker._maybe_init_r1fs_for_startup())
+      engine.assert_called_once_with(logger=worker.log, **params)
+      self.assertFalse(hasattr(worker, '_startup_r1fs_parameters'))
+
+  def test_vpn_and_exempt_workers_start_without_reading_credentials(self):
+    """Skip the provider when the worker does not need R1FS initialization.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestServingR1fsCredentials('test_vpn_and_exempt_workers_start_without_reading_credentials').run()
+    <unittest.result.TestResult run=1 errors=0 failures=0>
+    """
+    provider = Mock()
+    for mode in ('vpn', 'exempt', 'initialized'):
+      with self.subTest(mode=mode):
+        worker = ModelServingProcess.__new__(ModelServingProcess)
+        worker.start = Mock()
+        worker.r1fs = object() if mode == 'initialized' else None
+        worker._is_vpn_implementation = Mock(return_value=mode == 'vpn')
+        if mode == 'exempt':
+          worker._uses_serving_r1fs = Mock(return_value=False)  # An extension can declare another storage backend.
+        worker._start_with_r1fs_credentials(provider)
+        worker.start.assert_called_once_with()
+        self.assertFalse(hasattr(worker, '_startup_r1fs_parameters'))
+    provider.assert_not_called()

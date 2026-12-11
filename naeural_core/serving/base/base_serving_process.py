@@ -231,6 +231,55 @@ class ModelServingProcess(
     vpn_value = str(os.environ.get("EE_VPN_IMPL", False)).lower()
     return vpn_value in ["true", "1", "yes", "y", "t", "on"]
 
+  def _uses_serving_r1fs(self):
+    """Check whether this worker needs the serving-local engine.
+
+    VPN workers skip local R1FS. A serving extension can override this policy
+    when it deliberately uses another artifact source.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+        Whether the worker uses a serving-local R1FS engine.
+
+    Examples
+    --------
+    >>> worker._uses_serving_r1fs()  # doctest: +SKIP
+    """
+    return not self._is_vpn_implementation()
+
+  def _start_with_r1fs_credentials(self, provider):
+    """Start a worker with only its private R1FS constructor inputs.
+
+    Put the inputs on the process object only while multiprocessing creates
+    the child. In-process workers use the node's initialized R1FS singleton.
+
+    Parameters
+    ----------
+    provider : callable
+        Returns the current R1FS constructor arguments for this node.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> worker._start_with_r1fs_credentials(holder.r1fs_parameters)  # doctest: +SKIP
+    """
+    if not self._uses_serving_r1fs() or self.r1fs is not None:
+      self.start()  # A VPN, exempt or already initialized worker needs no credential copy.
+      return
+    self._startup_r1fs_parameters = provider()  # The worker process object's spawn payload carries the inputs.
+    try:
+      self.start()
+    finally:
+      self.__dict__.pop('_startup_r1fs_parameters', None)  # Never retain the staging reference in the parent.
+
   def _maybe_init_r1fs_for_startup(self):
     """Initialize the serving-local ``R1FSEngine`` when serving policy allows it.
 
@@ -242,10 +291,9 @@ class ModelServingProcess(
         startup of R1FS.
     """
 
-    # The current serving policy is "start R1FS for all normal serving
-    # processes, skip VPN implementations". We short-circuit early so VPN
-    # processes do not incur IPFS bootstrap work they are not expected to use.
-    if self._is_vpn_implementation():
+    # Take the inputs out of the spawned process object before entering the engine constructor.
+    parameters = self.__dict__.pop('_startup_r1fs_parameters', {})
+    if not self._uses_serving_r1fs():
       return None
 
     # Serving processes are spawned children, so they cannot rely on the
@@ -254,6 +302,7 @@ class ModelServingProcess(
     if self.r1fs is None:
       self.r1fs = R1FSEngine(
         logger=self.log,
+        **parameters,
       )
     return self.r1fs
 
@@ -907,7 +956,9 @@ class ModelServingProcess(
               color="r",
             )
       self._send_message(command=_error, inputs=str_except)
-    #end try-except
+    finally:
+      # Startup may fail before the child reaches R1FS. Discard its staging reference in that case too.
+      self.__dict__.pop('_startup_r1fs_parameters', None)
     self.P("Closing Serving Process execution loop...")
     # TODO: cleanup stuff
     self.shutdown(from_parallel=True)

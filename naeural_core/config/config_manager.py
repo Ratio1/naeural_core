@@ -18,6 +18,7 @@ from naeural_core import Logger
 from naeural_core.manager import Manager
 from naeural_core.config.mixins import _ConfigManagerCheckMixin
 from naeural_core.config.config_manager_commands import ConfigCommandHandlers
+from naeural_core.config.runtime_dauth_credentials import MQTT_PASSWORD_REF, get_dauth_credentials
 from naeural_core.business.deployment_lifecycle import DeploymentLifecycle, SERVICE_KEY
 from naeural_core.config.runtime_secret_resolution import (
   overlay_canonical_secret_references,
@@ -706,8 +707,16 @@ class ConfigManager(
       ):
         # Leave a disabled config for the filesystem manager and strip unresolved uploader-only settings.
         upload.update(ENABLED=False, CONFIG_UPLOADER={})
-    # Keep MQTT and any remaining configured credentials required at startup.
-    self.log.replace_secrets(self.config_app, pattern="$EE_", allow_missing=False)
+    credentials = get_dauth_credentials(self.shmem)
+    if credentials is None:
+      self.log.replace_secrets(self.config_app, pattern="$EE_", allow_missing=False)
+    else:
+      # Preserve the shared MQTT reference so only communication consumers receive its value.
+      self.log.replace_secrets(self.config_app, pattern="$EE_", allow_missing=False,
+                               deferred_env_keys=ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS)
+      params = (self.cfg_app_communication or {}).get("PARAMS", {})
+      if params.get(ct.COMMS.PASS) == MQTT_PASSWORD_REF and credentials.get("EE_MQTT") is None:
+        raise ValueError("Required MQTT credential EE_MQTT is unavailable")  # Keep the stock startup check strict.
 
     # set the communication configuration in shmem to be used in a facile way in map reduce streams
     self.shmem['config_communication'] = self.cfg_app_communication

@@ -124,6 +124,7 @@ class ServingManager(Manager):
                log_timeouts_period=3600,
                monitor_each_k_inferences=10,
                monitor_callback=None,
+               r1fs_parameters_provider=None,
                **kwargs):
     """
     The main ServingManager
@@ -135,6 +136,8 @@ class ServingManager(Manager):
       
     full_debug : TYPE, optional
       show "extreme" debug info. The default is False.
+    r1fs_parameters_provider : callable or None, optional
+      Supplies R1FS constructor inputs for a newly starting worker.
             
       
     **kwargs : TYPE
@@ -167,6 +170,7 @@ class ServingManager(Manager):
 
     """
     self.shmem = shmem
+    self._r1fs_parameters_provider = r1fs_parameters_provider  # This stays in the manager process.
     # TODO: maybe add SharedMemoryManager to each serving process instance under category=ct.SHMEM.SERVING
     # however keep in mind that it will not work for simple dicts!!!
       
@@ -1052,7 +1056,12 @@ class ServingManager(Manager):
         self.log.start_timer('create_server_start()')
         self.P("Running process {}...".format(_server))
         _server.daemon = True
-        _server.start()
+        # An extension's constructor and ordinary start contract still work without the R1FS hook.
+        start_with_r1fs = getattr(_server, '_start_with_r1fs_credentials', None)
+        if self._r1fs_parameters_provider is not None and callable(start_with_r1fs):
+          start_with_r1fs(self._r1fs_parameters_provider)
+        else:
+          _server.start()
         sleep(2)
         self.owner.set_loop_stage('3.serving.start.{}.postsleep'.format(server_name))
         if _server.exitcode is not None:

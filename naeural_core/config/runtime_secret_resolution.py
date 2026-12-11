@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 
+from collections import ChainMap
 from copy import deepcopy
 
 from naeural_core import constants as ct
@@ -225,6 +226,13 @@ def build_runtime_pipeline_config(canonical_pipeline, secret_plugins=None, envir
   dict
       Runtime-only pipeline configuration.
   """
+  if (canonical_pipeline.get(ct.CONFIG_STREAM.K_NAME) == ct.CONST_ADMIN_PIPELINE_NAME
+      and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS')):
+    # Stock admin consumers resolve their own reference when they need a credential.
+    environment = ChainMap(
+      {key: "$" + key for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS},
+      os.environ if environment is None else environment,
+    )
   runtime_pipeline = resolve_environment_references(
     canonical_pipeline,
     environment=environment,

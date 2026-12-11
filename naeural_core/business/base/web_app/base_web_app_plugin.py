@@ -508,6 +508,7 @@ class BaseWebAppPlugin(
       if logs_reader is not None:
         logs = logs_reader.get_next_characters()
         if len(logs) > 0:
+          logs = self._redact_dauth_output(logs)  # Keep private values out of the logger and status buffers.
           self.on_log_handler(logs, key)
           need_to_print_logs = False
           if self.cfg_supress_logs_after_interval is None:
@@ -534,6 +535,7 @@ class BaseWebAppPlugin(
       if err_logs_reader is not None:
         err_logs = err_logs_reader.get_next_characters()
         if len(err_logs) > 0:
+          err_logs = self._redact_dauth_output(err_logs)
           self.on_log_handler(err_logs, key)
           indented_err_logs = self.indent_strings(err_logs, indent=indent)
           self.P(f"Showing error logs [{key}]:\n{indented_err_logs}")
@@ -546,6 +548,7 @@ class BaseWebAppPlugin(
     if logs_reader is not None:
       logs = logs_reader.get_next_characters()
       if len(logs) > 0:
+        logs = self._redact_dauth_output(logs)  # The shutdown drain uses the same masking as the live reader.
         self.P(f"[stdout][{key}]: {logs}")
         self.logs.append(f"[{key}]: {logs}")
 
@@ -553,6 +556,7 @@ class BaseWebAppPlugin(
     if err_logs_reader is not None:
       err_logs = err_logs_reader.get_next_characters()
       if len(err_logs) > 0:
+        err_logs = self._redact_dauth_output(err_logs)
         self.P(f"[stderr][{key}]: {err_logs}")
         self.err_logs.append(f"[{key}]: {err_logs}")
     return

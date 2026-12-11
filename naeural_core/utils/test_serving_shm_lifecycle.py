@@ -389,6 +389,35 @@ class ServingShmLifecycleTests(unittest.TestCase):
         self.assertEqual(shm._shm.size, expected * 12)
         self.assertEqual(shm._shm_additional.size, expected * 11 * 4)
 
+  def test_private_provider_preserves_the_legacy_worker_signature(self):
+    """An explicit-signature extension can start with private dAuth enabled.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_private_provider_preserves_the_legacy_worker_signature').debug()
+    """
+    # This constructor deliberately accepts exactly the pre-dAuth serving arguments.
+    def legacy_worker(server_name, comm_eng, full_debug, inprocess, default_config, upstream_config,
+                      log, environment_variables, version, npy_shm_kwargs, comm_method):
+      return _Process(server_name=server_name, inprocess=inprocess, comm_method=comm_method)
+
+    manager = _manager({'COMM_METHOD': 'pipe'})
+    provider = mock.Mock()
+    manager._r1fs_parameters_provider = provider
+    manager._get_module_name_and_class = lambda **kwargs: ('test', 'Process', legacy_worker, {})
+    self.assertEqual(manager._create_server('DETECTOR'), 'DETECTOR')
+    self.addCleanup(manager._cleanup_server, 'DETECTOR', wait=True)
+    self.assertEqual(manager._servers['DETECTOR'][_SM.SERVER].calls, ['start'])
+    provider.assert_not_called()  # A worker without the R1FS capability never reads node credentials.
+
   def test_pipe_and_inprocess_startup_never_construct_shared_memory(self):
     for inprocess, method in ((False, "pipe"), (True, "shm"), (True, "pipe")):
       with self.subTest(inprocess=inprocess, method=method):

@@ -1028,9 +1028,6 @@ class ServingManager(Manager):
       npy_shm, npy_shm_kwargs, comm_method = self._create_serving_shm(
         server_name, inprocess, self.get_comm_method())
       self.log.stop_timer('create_server_shm_start()')
-      # Use the worker's existing spawn payload to carry only its R1FS constructor inputs.
-      provider = self._r1fs_parameters_provider
-      private_kwargs = {} if provider is None else {'r1fs_parameters': provider()}
       _server = _Class(
         server_name=server_name,
         comm_eng=comm_client,
@@ -1043,7 +1040,6 @@ class ServingManager(Manager):
         version=_version,
         npy_shm_kwargs=npy_shm_kwargs,
         comm_method=comm_method,
-        **private_kwargs,
       )
       self.log.stop_timer('create_server_new()')
 
@@ -1060,7 +1056,12 @@ class ServingManager(Manager):
         self.log.start_timer('create_server_start()')
         self.P("Running process {}...".format(_server))
         _server.daemon = True
-        _server.start()
+        # An extension's constructor and ordinary start contract still work without the R1FS hook.
+        start_with_r1fs = getattr(_server, '_start_with_r1fs_credentials', None)
+        if self._r1fs_parameters_provider is not None and callable(start_with_r1fs):
+          start_with_r1fs(self._r1fs_parameters_provider)
+        else:
+          _server.start()
         sleep(2)
         self.owner.set_loop_stage('3.serving.start.{}.postsleep'.format(server_name))
         if _server.exitcode is not None:

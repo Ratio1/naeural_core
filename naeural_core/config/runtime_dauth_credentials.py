@@ -2,7 +2,9 @@
 
 import base64
 import os
+from threading import Lock
 
+from naeural_core.utils.process_credentials import RetiredCredentialFingerprints
 from ratio1.const.base import dAuth
 
 
@@ -10,6 +12,35 @@ DAUTH_CREDENTIALS_KEY = "_runtime_dauth_credentials"
 _TUNNEL_PREFIX = "EE_CLOUDFLARE_TOKEN_"
 MQTT_PASSWORD_REF = "$EE_MQTT"
 GIT_TOKEN_REF = "$EE_GITVER"
+
+
+def _relay_credentials(grants):
+  """Decode the relay username and password from one provisioning snapshot.
+
+  Parameters
+  ----------
+  grants : dict
+    Current or locally provisioned dAuth credentials.
+
+  Returns
+  -------
+  tuple of str
+    Relay account and password, or two empty strings if unavailable.
+
+  Examples
+  --------
+  >>> _relay_credentials({})
+  ('', '')
+  """
+  relay_key = grants.get("EE_IPFS_API_KEY_BASE64")
+  if relay_key:
+    try:
+      account, separator, secret = base64.b64decode(relay_key, validate=True).decode("utf-8").partition(":")
+      if account and separator and secret:
+        return account, secret  # A partial or malformed account never reaches the transport.
+    except ValueError:
+      pass  # The R1FS engine reports unavailable relay authentication without printing the input.
+  return "", ""  # Empty arguments keep the SDK from falling back to a later environment copy.
 
 
 class RuntimeDauthCredentials:
@@ -40,6 +71,8 @@ class RuntimeDauthCredentials:
     # Move only the known stock credentials out of the node's inherited environment.
     self.__local = {key: os.environ.pop(key) for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS if key in os.environ}
     self.__latest = None  # No oracle has replaced local bootstrap inputs yet.
+    self.__refresh_lock = Lock()  # A concurrent replacement must retire each preceding generation once.
+    self.__retired = RetiredCredentialFingerprints()  # This is consulted only for redaction.
 
   def accept(self, verified_grants):
     """Replace the node's grant snapshot after an accepted reply.
@@ -67,7 +100,16 @@ class RuntimeDauthCredentials:
       and (supervisor or not key.startswith(_TUNNEL_PREFIX))
     }
     broker = tuple(verified_grants.get(key) for key in ("EE_MQTT_HOST", "EE_MQTT_USER", "EE_MQTT_PORT"))
-    self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
+    with self.__refresh_lock:
+      if self.__latest is not None:
+        previous = self.__latest[0]
+        retired = set(previous.values()) - set(credentials.values())
+        if previous.get("EE_IPFS_API_KEY_BASE64") != credentials.get("EE_IPFS_API_KEY_BASE64"):
+          retired.add(_relay_credentials(previous)[1])  # A launcher alias may contain the decoded password.
+        retired.discard("")  # An absent relay value is not a credential.
+        if retired:
+          self.__retired.remember(retired)  # Record before publishing the replacement generation.
+      self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
 
   def get(self, key):
     """Read one credential for an authorized consumer.
@@ -124,19 +166,20 @@ class RuntimeDauthCredentials:
 
     Returns
     -------
-    frozenset of str
-      Known bootstrap and current credential literals.
+    frozenset
+      Bootstrap and current credential literals plus the retired fingerprint matcher.
 
     Examples
     --------
     >>> isinstance(RuntimeDauthCredentials().redaction_values(), frozenset)
     True
     """
-    # A configured alias may still contain a bootstrap value superseded by dAuth.
+    # A configured alias may still contain a bootstrap or previously granted value.
     latest = self.__latest
     granted = {} if latest is None else latest[0]
-    relay_password = self.r1fs_parameters()['ipfs_api_key_password']
-    return frozenset(value for value in (*self.__local.values(), *granted.values(), relay_password) if value)
+    relay_passwords = (_relay_credentials(self.__local)[1], _relay_credentials(granted)[1])
+    known = frozenset(value for value in (*self.__local.values(), *granted.values(), *relay_passwords) if value)
+    return known | {self.__retired}  # Callers can match retired values only in supplied text.
 
   def mqtt_password(self, params):
     """Select the node password for its configured or assigned broker.
@@ -188,15 +231,7 @@ class RuntimeDauthCredentials:
     """
     latest = self.__latest  # Take both inputs from the same reply.
     grants = self.__local if latest is None else latest[0]
-    relay_key = grants.get("EE_IPFS_API_KEY_BASE64")
-    user, password = "", ""  # Empty arguments keep the SDK from falling back to a later environment copy.
-    if relay_key:
-      try:
-        account, separator, secret = base64.b64decode(relay_key, validate=True).decode("utf-8").partition(":")
-        if account and separator and secret:
-          user, password = account, secret  # A partial or malformed account never reaches the transport.
-      except ValueError:
-        pass  # The R1FS engine reports unavailable relay authentication without printing the input.
+    user, password = _relay_credentials(grants)
     return {
       "base64_swarm_key": grants.get("EE_SWARM_KEY_CONTENT_BASE64") or "",
       "ipfs_api_key_username": user,
@@ -235,8 +270,8 @@ def dauth_redaction_values(shmem):
 
   Returns
   -------
-  iterable of str
-    Literals to omit from an environment or redact from diagnostics.
+  iterable
+    Active literals and retired fingerprints for process and diagnostic redactors.
 
   Examples
   --------

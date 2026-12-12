@@ -27,7 +27,7 @@ dependencies = [
   "pyyaml>=6.0",
   "pyarrow>=15",
   # Use the SDK release that can omit credential exports and retain startup credential references.
-  "ratio1>=3.5.77",
+  "ratio1>=3.5.78",
   "minio",
   "gql",
   "opencv-python-headless",

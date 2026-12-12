@@ -51,6 +51,37 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       self.assertEqual(remove_credential_aliases({'ALIAS': 'prefix-canary', 'MODE': 'local'},
                                                  dauth_redaction_values(shmem)), {'MODE': 'local'})
 
+  def test_scoped_mqtt_fallbacks_and_custom_credentials(self):
+    """Keep the received MQTT grant within the signed broker pool.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A local broker uses a separate provisioned password and can define its own failover list.
+    """
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept({'EE_MQTT_HOST': 'broker', 'EE_MQTT_PORT': 8883, 'EE_MQTT_USER': 'account',
+                     'EE_MQTT': 'synthetic', 'EE_MQTT_HOSTS': ['broker', 'alternate'], 'EE_SECURED': True})
+      shmem = {DAUTH_CREDENTIALS_KEY: holder}
+      params = {'HOST': 'broker', 'PORT': 8883, 'USER': 'account', 'PASS': '$EE_MQTT', 'SECURED': 1}
+      self.assertEqual(node_mqtt_parameters(shmem, params)['HOSTS'], ['broker', 'alternate'])
+      self.assertEqual(node_mqtt_parameters(shmem, {**params, 'HOSTS': []})['HOSTS'], [])
+      with self.assertRaisesRegex(ValueError, 'outside the assigned broker profile'):
+        node_mqtt_parameters(shmem, {**params, 'HOSTS': ['local-only']})
+      with self.assertRaisesRegex(ValueError, 'broker-specific credential'):
+        node_mqtt_parameters(shmem, {**params, 'SECURED': False})
+      explicit = {**params, 'HOST': 'local-only', 'PASS': 'locally-provisioned', 'SECURED': False}
+      self.assertEqual(node_mqtt_parameters(shmem, explicit), explicit)
+      self.assertEqual(params['PASS'], '$EE_MQTT')
+
   def test_r1fs_arguments_are_fresh_and_include_no_other_grants(self):
     """Pass only the swarm key and decoded relay credentials to a serving worker."""
     relay = base64.b64encode(b'relay-user:relay-pass').decode()

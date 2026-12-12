@@ -201,10 +201,15 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   admin tunnel mappings. The node captures the ten stock credentials from local
   provisioning before loading startup config and replaces that bootstrap set with
   each accepted reply. An omitted Git update grant can use the configured local
-  token. Failed requests keep the last accepted snapshot. An older Edge build
-  continues to use its existing environment readers.
+  token. Transient request failures keep the last accepted snapshot. A verified
+  revocation clears credentials bound to the old key before rotation. An older
+  Edge build continues to use its existing environment readers.
 - The saved MQTT, updater and admin tunnel config retains credential references.
-  Stock transports resolve them when connecting, and the managed tunnel writes
+  Stock MQTT transports and embedded SDK sessions resolve the password after
+  selecting their broker settings. The signed password and fallback hosts belong
+  to the assigned account and endpoint. For a custom broker, set its host, port,
+  user and TLS settings, and point `PASS` to a separate deployment secret such as
+  `$EE_CUSTOM_MQTT_PASSWORD`. The managed tunnel writes
   the token through its existing stdin pipe. A serving worker receives only its
   two R1FS grant inputs across spawn when it initializes a local engine. The
   manager preserves the serving extension constructor contract and drops its

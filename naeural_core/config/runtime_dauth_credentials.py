@@ -1,17 +1,25 @@
 """Hold the node's stock dAuth credentials outside configuration and environment."""
 
 import base64
+import json
 import os
 from threading import Lock
 
 from naeural_core.utils.process_credentials import RetiredCredentialFingerprints
+from ratio1.const import COMMS
 from ratio1.const.base import dAuth
+from ratio1.const.environment import ENVIRONMENT
 
 
 DAUTH_CREDENTIALS_KEY = "_runtime_dauth_credentials"
 _TUNNEL_PREFIX = "EE_CLOUDFLARE_TOKEN_"
 MQTT_PASSWORD_REF = "$EE_MQTT"
 GIT_TOKEN_REF = "$EE_GITVER"
+_MQTT_IDENTITY_FIELDS = {
+  COMMS.HOST: ENVIRONMENT.EE_MQTT_HOST,
+  COMMS.USER: ENVIRONMENT.EE_MQTT_USER,
+  COMMS.PORT: ENVIRONMENT.EE_MQTT_PORT,
+}
 
 
 def _relay_credentials(grants):
@@ -70,6 +78,7 @@ class RuntimeDauthCredentials:
   def __init__(self):
     # Move only the known stock credentials out of the node's inherited environment.
     self.__local = {key: os.environ.pop(key) for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS if key in os.environ}
+    self.__local_mqtt = {key: os.getenv(key) for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)}
     self.__latest = None  # No oracle has replaced local bootstrap inputs yet.
     self.__refresh_lock = Lock()  # A concurrent replacement must retire each preceding generation once.
     self.__retired = RetiredCredentialFingerprints()  # This is consulted only for redaction.
@@ -99,7 +108,10 @@ class RuntimeDauthCredentials:
       if key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS and isinstance(value, str) and value.strip()
       and (supervisor or not key.startswith(_TUNNEL_PREFIX))
     }
-    broker = tuple(verified_grants.get(key) for key in ("EE_MQTT_HOST", "EE_MQTT_USER", "EE_MQTT_PORT"))
+    # Capture routing and trust requirements from the same reply as the password.
+    broker = {key: verified_grants.get(key) for key in (
+      *_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS, ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED
+    )}
     with self.__refresh_lock:
       if self.__latest is not None:
         previous = self.__latest[0]
@@ -181,33 +193,58 @@ class RuntimeDauthCredentials:
     known = frozenset(value for value in (*self.__local.values(), *granted.values(), *relay_passwords) if value)
     return known | {self.__retired}  # Callers can match retired values only in supplied text.
 
-  def mqtt_password(self, params):
-    """Select the node password for its configured or assigned broker.
+  def mqtt_parameters(self, params):
+    """Resolve the current node MQTT profile for the final connection parameters.
 
     Parameters
     ----------
     params : dict
-      Actual connection parameters after caller overrides.
+      Actual broker parameters after caller overrides.
 
     Returns
     -------
-    str or None
-      Credential only when the transport matches the assigned service.
+    dict or None
+      Independent transport parameters when the password belongs to this broker.
 
     Examples
     --------
-    >>> RuntimeDauthCredentials().mqtt_password({}) is None
+    >>> RuntimeDauthCredentials().mqtt_parameters({}) is None
     True
     """
-    latest = self.__latest
-    if latest is None:
-      local_password = self.__local.get("EE_MQTT")  # The operator supplied the local transport configuration.
-      return local_password if local_password and local_password.strip() else None
-    credentials, broker = latest
-    for key, value in zip(("HOST", "USER", "PORT"), broker):
-      if value is not None and str(params.get(key)) != str(value):
-        return None  # An unrelated transport must have its own explicit credential.
-    return credentials.get("EE_MQTT")
+    latest = self.__latest  # Keep the password, endpoint and candidate hosts from one generation.
+    credentials, broker = (self.__local, self.__local_mqtt) if latest is None else latest
+    password = credentials.get(ENVIRONMENT.EE_MQTT)
+    if not password or not password.strip():
+      return None
+    if latest is not None and not all(broker.get(key) for key in _MQTT_IDENTITY_FIELDS.values()):
+      return None  # An incomplete assignment cannot authorize a destination for the password.
+    for field, key in _MQTT_IDENTITY_FIELDS.items():
+      value = broker.get(key)
+      if value and str(params.get(field)) != str(value):
+        return None  # A custom broker or login requires its own configured password.
+    secured = broker.get(ENVIRONMENT.EE_MQTT_SECURED)
+    if secured is None:
+      secured = broker.get(ENVIRONMENT.EE_SECURED)
+    if str(secured).strip().upper() in ("TRUE", "1") and str(params.get(COMMS.SECURED)).strip().upper() not in ("TRUE", "1"):
+      return None  # An explicit transport downgrade must not send a TLS grant in plaintext.
+
+    resolved = {**params, COMMS.PASS: password}
+    assigned_hosts = broker.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
+    if COMMS.HOSTS not in params:
+      # Explicitly record the assigned fallback list, including an empty list, for embedded SDK consumers.
+      resolved[COMMS.HOSTS] = assigned_hosts if latest is not None or broker.get(ENVIRONMENT.EE_MQTT_HOST) else []
+    elif latest is not None:
+      hosts = params[COMMS.HOSTS] or []
+      if isinstance(hosts, str):
+        hosts = json.loads(hosts)
+      if isinstance(assigned_hosts, str):
+        assigned_hosts = json.loads(assigned_hosts)
+      if not isinstance(hosts, (list, tuple)) or not isinstance(assigned_hosts, (list, tuple)):
+        raise ValueError("MQTT HOSTS must be a list of nonempty hostnames")
+      allowed = (params[COMMS.HOST], *assigned_hosts)
+      if any(not isinstance(host, str) or host.strip() not in allowed for host in hosts):
+        raise ValueError("MQTT HOSTS includes an endpoint outside the assigned broker profile")
+    return resolved
 
   def r1fs_parameters(self):
     """Return only the inputs needed by one R1FS constructor.
@@ -303,10 +340,11 @@ def node_mqtt_parameters(shmem, params):
   {'PASS': 'custom'}
   """
   holder = get_dauth_credentials(shmem)
-  if holder is not None and params.get("PASS") == MQTT_PASSWORD_REF:
-    # Keep the canonical shared mapping reference-only and do not send a literal placeholder to MQTT.
-    password = holder.mqtt_password(params)
-    if not password:
-      raise ValueError("Required MQTT credential EE_MQTT is unavailable for this broker")
-    return {**params, "PASS": password}
+  if holder is not None and params.get(COMMS.PASS) == MQTT_PASSWORD_REF:
+    # Keep the shared mapping reference-only and report a safe local configuration path for custom brokers.
+    resolved = holder.mqtt_parameters(params)
+    if resolved is None:
+      raise ValueError("Required MQTT credential EE_MQTT is unavailable for this broker. "
+                       "Configure a broker-specific credential for a custom connection.")
+    return resolved
   return params  # Explicit connection settings and standalone consumers keep their existing behavior.

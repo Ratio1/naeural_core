@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials
 from naeural_core.main import orchestrator as orchestrator_module
 from naeural_core.main.orchestrator import Orchestrator
 
@@ -104,6 +105,40 @@ class TestStartupDauth(unittest.TestCase):
     self.assertEqual(rotate.call_count, 1)
     self.assertEqual(max_tries, [5, 2])
     self.assertEqual((warned, reloads), (False, 1))
+
+  def test_broker_grants_follow_an_accepted_identity_through_startup(self):
+    """Keep credentials after a transient fault, and clear them on verified revocation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The fixture simulates a failed request immediately after a verified revocation.
+    """
+    with mock.patch.dict("os.environ", {}, clear=True):
+      holder = RuntimeDauthCredentials()
+      initial = {"EE_MQTT": "synthetic-old", "EE_MQTT_HOST": "broker", "EE_MQTT_PORT": 8883, "EE_MQTT_USER": "client"}
+      holder.accept(initial)
+      rounds = []
+      def attach_holder(eng, revoked=False):
+        eng._app_shmem = {DAUTH_CREDENTIALS_KEY: holder}
+        eng._blockchain_manager.dauth_revoked_by = "0xoracle" if revoked and not rounds else None
+        rounds.append(1)  # Simulate the blockchain engine clearing the verdict for a separate attempt.
+      with mock.patch.object(orchestrator_module, "node_keeps_authorized_addrs", return_value=False):
+        self._run([None], on_call=attach_holder)
+      self.assertEqual(holder.get("EE_MQTT"), "synthetic-old")
+      rounds.clear()
+      with mock.patch.object(Orchestrator, "_rotate_revoked_node_key") as rotate:
+        max_tries, warned, reloads = self._run([initial, None], on_call=lambda eng: attach_holder(eng, revoked=True))
+      rotate.assert_called_once()
+      self.assertEqual((max_tries, warned, reloads), ([5, 2], True, 0))
+      self.assertIsNone(holder.get("EE_MQTT"))
 
   def test_a_stop_requested_before_the_first_round_sends_no_request(self):
     max_tries, warned, reloads = self._run([{"EE_SUPERVISOR": "false"}], stop_before=True)

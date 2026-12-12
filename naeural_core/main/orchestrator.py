@@ -420,6 +420,7 @@ class Orchestrator(DecentrAIObject,
     start_ts = time()
     done = False
     tries = 0
+    rotated_revoked_key = False
     # Stays None when a stop was requested before the first round, so the checks after the loop still work.
     dct_env_output = None
     # Older Edge issuer plugins still look for their provisioning in the environment.
@@ -445,6 +446,8 @@ class Orchestrator(DecentrAIObject,
         if credentials is not None:
           credentials.accept({})  # A revoked identity must never retain its grant snapshot.
         self._rotate_revoked_node_key()
+        rotated_revoked_key = True
+        dct_env_output = {}  # Only an accepted reply for the new identity can finish bootstrap.
       elif credentials is not None and dct_env_output:
         credentials.accept(dct_env_output)  # Failed and busy requests preserve the previous accepted state.
       # Will be None in case of bad URL. In that case there is no need to reattempt it.
@@ -474,8 +477,11 @@ class Orchestrator(DecentrAIObject,
     # and a seed node get None in the first round without sending any request (node_keeps_authorized_addrs: the
     # nodes that keep their allowed senders across restarts), and are not warned.
     if not done or (dct_env_output is None and (tries > 1 or not node_keeps_authorized_addrs())):
+      detail = 'Continuing with local environment...'
+      if rotated_revoked_key and credentials is not None:
+        detail = 'The new node key has no dAuth grants. Credentials bound to the revoked key were cleared.'
       self.P(f'WARNING: <{self.eth_address}> could not retrieve dAuth ({tries} rounds in {time() - start_ts:.1f}s, '
-             f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). Continuing with local environment...')
+             f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). {detail}')
 
     if dct_env_output is not None and len(dct_env_output) > 0:
       # Show only operating keys that were actually installed into the process environment.

@@ -33,11 +33,13 @@ class _Dauth:
 
 class TestStartupDauth(unittest.TestCase):
 
-  def _run(self, answers, on_call=None, stop_before=False):
+  def _run(self, answers, on_call=None, stop_before=False, holder=None):
     eng = Orchestrator.__new__(Orchestrator)  # the method needs only the fields set here
     eng.config_data = {ct.CONFIG_STARTUP_v2.K_EE_ID: "node-1"}
     eng._Orchestrator__evm_network = "mainnet"
     eng._return_code = ct.CODE_SHUTDOWN if stop_before else None
+    if holder is not None:
+      eng._app_shmem = {DAUTH_CREDENTIALS_KEY: holder}  # The entry point attaches the holder before requesting dAuth.
     eng._blockchain_manager = _Dauth(answers, on_call=(lambda: on_call(eng)) if on_call else None)
     lines, reloads = [], []
     eng.P = lambda msg, **kwargs: lines.append(msg)
@@ -126,16 +128,14 @@ class TestStartupDauth(unittest.TestCase):
       initial = {"EE_MQTT": "synthetic-old", "EE_MQTT_HOST": "broker", "EE_MQTT_PORT": 8883, "EE_MQTT_USER": "client"}
       holder.accept(initial)
       rounds = []
-      def attach_holder(eng, revoked=False):
-        eng._app_shmem = {DAUTH_CREDENTIALS_KEY: holder}
-        eng._blockchain_manager.dauth_revoked_by = "0xoracle" if revoked and not rounds else None
+      def revoke_only_on_first_call(eng):
+        eng._blockchain_manager.dauth_revoked_by = "0xoracle" if not rounds else None
         rounds.append(1)  # Simulate the blockchain engine clearing the verdict for a separate attempt.
       with mock.patch.object(orchestrator_module, "node_keeps_authorized_addrs", return_value=False):
-        self._run([None], on_call=attach_holder)
+        self._run([None], holder=holder)
       self.assertEqual(holder.get("EE_MQTT"), "synthetic-old")
-      rounds.clear()
       with mock.patch.object(Orchestrator, "_rotate_revoked_node_key") as rotate:
-        max_tries, warned, reloads = self._run([initial, None], on_call=lambda eng: attach_holder(eng, revoked=True))
+        max_tries, warned, reloads = self._run([initial, None], holder=holder, on_call=revoke_only_on_first_call)
       rotate.assert_called_once()
       self.assertEqual((max_tries, warned, reloads), ([5, 2], True, 0))
       self.assertIsNone(holder.get("EE_MQTT"))

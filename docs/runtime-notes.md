@@ -209,7 +209,8 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   selecting their broker settings. The signed password and fallback hosts belong
   to the assigned account and endpoint. For a custom broker, set its host, port,
   user and TLS settings, and point `PASS` to a separate deployment secret such as
-  `$EE_CUSTOM_MQTT_PASSWORD`. The managed tunnel writes
+  `$EE_CUSTOM_MQTT_PASSWORD`. Provide `HOSTS` explicitly when that custom broker
+  has its own fallback endpoints. The managed tunnel writes
   the token through its existing stdin pipe. A serving worker receives only its
   two R1FS grant inputs across spawn when it initializes a local engine. The
   manager preserves the serving extension constructor contract and drops its

@@ -79,7 +79,9 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, 'broker-specific credential'):
         node_mqtt_parameters(shmem, {**params, 'SECURED': False})
       explicit = {**params, 'HOST': 'local-only', 'PASS': 'locally-provisioned', 'SECURED': False}
-      self.assertEqual(node_mqtt_parameters(shmem, explicit), explicit)
+      self.assertEqual(node_mqtt_parameters(shmem, explicit), {**explicit, 'HOSTS': []})
+      custom_failover = {**explicit, 'HOSTS': ['local-fallback']}
+      self.assertEqual(node_mqtt_parameters(shmem, custom_failover), custom_failover)
       self.assertEqual(params['PASS'], '$EE_MQTT')
 
   def test_r1fs_arguments_are_fresh_and_include_no_other_grants(self):

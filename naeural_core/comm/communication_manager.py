@@ -13,7 +13,7 @@ import numpy as np
 
 from naeural_core import Logger
 from naeural_core import constants as ct
-from naeural_core.config.runtime_dauth_credentials import MQTT_PASSWORD_REF, get_dauth_credentials
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials
 from naeural_core.bc import DefaultBlockEngine, VerifyMessage
 from naeural_core.local_libraries import _ConfigHandlerMixin
 from naeural_core.manager import Manager
@@ -238,10 +238,7 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       and unrelated local or custom broker configurations take precedence.
     """
     config_instance = deepcopy(config_instance)  # Preserve the shared MQTT reference until after comm overrides.
-    scoped_mqtt = (
-      config_instance.get(ct.COMMS.PASS) == MQTT_PASSWORD_REF
-      and get_dauth_credentials(getattr(self, 'shmem', None)) is not None
-    )
+    scoped_mqtt = get_dauth_credentials(getattr(self, 'shmem', None)) is not None
     if (
       not scoped_mqtt  # The private resolver supplies candidates from the same generation as the password.
       and "HOSTS" not in config_instance

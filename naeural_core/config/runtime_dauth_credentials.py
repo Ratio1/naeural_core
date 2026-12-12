@@ -112,6 +112,9 @@ class RuntimeDauthCredentials:
     broker = {key: verified_grants.get(key) for key in (
       *_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS, ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED
     )}
+    hosts = broker[ENVIRONMENT.EE_MQTT_HOSTS]
+    if isinstance(hosts, list):
+      broker[ENVIRONMENT.EE_MQTT_HOSTS] = tuple(hosts)  # Keep the accepted candidate sequence immutable.
     with self.__refresh_lock:
       if self.__latest is not None:
         previous = self.__latest[0]
@@ -232,7 +235,10 @@ class RuntimeDauthCredentials:
     assigned_hosts = broker.get(ENVIRONMENT.EE_MQTT_HOSTS) or []
     if COMMS.HOSTS not in params:
       # Explicitly record the assigned fallback list, including an empty list, for embedded SDK consumers.
-      resolved[COMMS.HOSTS] = assigned_hosts if latest is not None or broker.get(ENVIRONMENT.EE_MQTT_HOST) else []
+      if latest is not None or broker.get(ENVIRONMENT.EE_MQTT_HOST):
+        resolved[COMMS.HOSTS] = list(assigned_hosts) if isinstance(assigned_hosts, tuple) else assigned_hosts
+      else:
+        resolved[COMMS.HOSTS] = []
     elif latest is not None:
       hosts = params[COMMS.HOSTS] or []
       if isinstance(hosts, str):
@@ -347,4 +353,7 @@ def node_mqtt_parameters(shmem, params):
       raise ValueError("Required MQTT credential EE_MQTT is unavailable for this broker. "
                        "Configure a broker-specific credential for a custom connection.")
     return resolved
-  return params  # Explicit connection settings and standalone consumers keep their existing behavior.
+  if holder is not None and COMMS.HOSTS not in params:
+    # A custom node account can name its own fallback list. Suppress inherited SDK defaults.
+    return {**params, COMMS.HOSTS: []}
+  return params  # Preserve explicit fallback lists and legacy or standalone configuration.

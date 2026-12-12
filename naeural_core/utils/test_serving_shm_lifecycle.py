@@ -8,6 +8,7 @@ These tests make no GPU, broker, model-download or live-node calls.
 
 import ast
 from collections import OrderedDict, defaultdict, deque
+from copy import deepcopy
 import importlib.util
 import itertools
 import multiprocessing as mp
@@ -146,13 +147,17 @@ _CONSTANT_ENV = {}
 exec(compile(ast.Module(body=[_serving_constants], type_ignores=[]), "SERVING", "exec"), _CONSTANT_ENV)
 _CT = types.SimpleNamespace(
   SERVING=_CONSTANT_ENV["SERVING"],
+  NOTIFICATION_TYPE=types.SimpleNamespace(STATUS_EXCEPTION="EXCEPTION"),
+  STATUS_TYPE=types.SimpleNamespace(STATUS_EXCEPTION="EXCEPTION", STATUS_NORMAL="NORMAL"),
+  NOTIFICATION_CODES=types.SimpleNamespace(SERVING_START_OK=1, SERVING_START_FAILED=2,
+    SERVING_START_FATAL_FAIL=3),
   PLUGIN_SEARCH=types.SimpleNamespace(LOC_SERVING_PLUGINS=[], SUFFIX_SERVING_PLUGINS="",
     SAFE_LOC_SERVING_PLUGINS=[], SERVING_SAFE_IMPORTS=[]),
   CUSTOM_DOWNLOADABLE_MODEL="CUSTOM_DOWNLOADABLE_MODEL", COVERED_SERVERS="COVERED_SERVERS",
 )
 _ENV = dict(os=os, re=re, uuid=uuid, uuid4=uuid.uuid4, monotonic=time.monotonic, np=np, time=time.time,
   strftime=time.strftime, gmtime=time.gmtime, sleep=lambda _: None,
-  threading=threading, traceback=traceback, OrderedDict=OrderedDict,
+  threading=threading, traceback=traceback, OrderedDict=OrderedDict, deepcopy=deepcopy,
   defaultdict=defaultdict, deque=deque, itertools=itertools, ct=_CT,
   SMConst=_SM, NumpySharedMemory=_SHM.NumpySharedMemory, shm_diag=_DIAG,
   comm_generator=lambda **kwargs: (_Comm(), _Comm()),
@@ -163,11 +168,13 @@ _ENV = dict(os=os, re=re, uuid=uuid, uuid4=uuid.uuid4, monotonic=time.monotonic,
 _Manager = _source_class("serving/serving_manager.py", "ServingManager", {
   "__init__", "startup", "get_server_name", "get_comm_method", "_create_server",
   "_create_serving_shm", "_release_server_resources", "_record_shm_failure",
-  "_retry_pending_cleanup",
+  "_retry_pending_cleanup", "_has_planned_cleanup", "_server_collector_timedelta", "_resolve_idle_timeout",
+  "_forget_restart", "maybe_start_server", "_stop_unused_server", "_advance_planned_cleanup",
   "_shm_summary_lines", "_shm_inventory_lines", "_cleanup_server", "stop_server",
   "stop_all_servers",
   "_get_server", "is_covered_by", "get_active_servers", "get_diagnostic_server_name",
   "_send_message", "_assign_server", "_check_equal_servers", "_maybe_complete_servers",
+  "set_live_servers", "get_unused_server_names",
 }, _ENV, base=_RuntimeBase)
 _WORKER_ENV = dict(_ENV)
 _Worker = _source_class("serving/base/base_serving_process.py", "ModelServingProcess", {
@@ -235,7 +242,6 @@ def _manager(config=None):
   """Use the actual manager constructor, then isolate model-discovery edges."""
   manager = _Manager(shmem={}, owner=types.SimpleNamespace(set_loop_stage=lambda *a, **kw: None), log=_Log())
   manager.cfg_serving_environment = dict(SHM_MAX_IMAGE_SHAPE=(2, 2, 3), **(config or {}))
-  manager._server_collector_timedelta = 3600
   manager._get_module_name_and_class = lambda **kwargs: ("test", "Process", _Process, {})
   manager._wait_for_result = lambda **kwargs: ("READY", "synthetic")
   manager.get_server_config = lambda name: {}
@@ -293,6 +299,201 @@ def _blocked_cleanup_child(ready, release):
 
 class ServingShmLifecycleTests(unittest.TestCase):
   """Pin creation ownership, minimum capacity and cleanup under failed startup."""
+
+  def test_idle_timeout_precedence_at_worker_startup(self):
+    """Verify fixed timeout policy in both the registry and child startup.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_idle_timeout_precedence_at_worker_startup').debug()
+    """
+    key = _CT.SERVING.SERVER_COLLECTOR_TIMEDELTA
+    unset = object()  # Distinguish an absent key from an explicit null.
+    cases = (
+      (8, 7, 6, 5, 8), (unset, 7, 6, 5, 5), (unset, None, 6, 5, 5),
+      (unset, 7, 6, unset, 7), (unset, None, 6, unset, 6),
+      (unset, None, unset, 5, 5), (None, float('inf'), 'bad', 5, 5),
+      (True, -1, float('nan'), False, 3600), (0, 7, 6, 5, 0),
+    )
+    for explicit, engine, model, node, expected in cases:
+      with self.subTest(explicit=explicit, engine=engine, model=model, node=node):
+        manager = _manager({} if node is unset else {key: node})
+        upstream = {} if explicit is unset else {key: explicit}
+        defaults = {} if model is unset else {key: model}
+        # Capture the child input at construction, before the simulated handshake.
+        capture_worker = mock.Mock(side_effect=_Process)
+        manager._get_module_name_and_class = lambda **kwargs: ('test', 'Process', capture_worker, defaults)
+        manager._create_server('DETECTOR', upstream_config=upstream, inprocess=True, engine_idle_timeout=engine)
+        self.addCleanup(manager._cleanup_server, 'DETECTOR', wait=True)
+        self.assertEqual(manager._servers['DETECTOR'][_SM.IDLE_TIMEOUT], expected)
+        self.assertEqual(capture_worker.call_args.kwargs['upstream_config'][key], expected)
+        # Later owners, and later node settings, cannot change a running generation's timeout.
+        manager.cfg_serving_environment[key] = 100
+        manager._create_server('DETECTOR', upstream_config={key: 100}, inprocess=True)
+        self.assertEqual(manager._servers['DETECTOR'][_SM.IDLE_TIMEOUT], expected)
+
+  def test_physical_worker_is_owned_by_its_live_alias(self):
+    """Check owner and current prediction protection through a physical alias.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_physical_worker_is_owned_by_its_live_alias').debug()
+    """
+    manager = _manager()
+    manager._create_server('DETECTOR_CUSTOM', inprocess=True)
+    self.addCleanup(manager._cleanup_server, 'DETECTOR_CUSTOM', wait=True)
+    manager._assign_server('DETECTOR', 'DETECTOR_CUSTOM')  # Register another route to this worker.
+    manager.set_live_servers(['detector'])
+    self.assertEqual(manager.get_unused_server_names(), [])
+    manager.set_live_servers([])
+    self.assertEqual(manager.get_unused_server_names(['detector']), [])
+    self.assertEqual(manager.get_unused_server_names(), ['DETECTOR_CUSTOM'])
+
+  def test_alias_restart_keeps_model_settings_after_a_failed_attempt(self):
+    """Keep the original physical identity and configuration through retry.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_alias_restart_keeps_model_settings_after_a_failed_attempt').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1, "COMM_METHOD": "pipe"})
+    # Only the first instance advertises the alias. Other instances keep their own startup arguments.
+    manager._maybe_complete_servers = lambda name, *args: (
+      manager._assign_server("DETECTOR", name) if name == "DETECTOR_FIRST" else None)
+    original_config = {"MODEL_NAME": "first-weights", "OPTION": {"window": 2},
+                       _CT.SERVING.SERVER_COLLECTOR_TIMEDELTA: 360000}
+    manager.maybe_start_server(("DETECTOR", "first"), upstream_config=original_config)
+    manager.maybe_start_server(("DETECTOR", "second"), upstream_config={"MODEL_NAME": "second-weights"})
+    first = manager._get_server("DETECTOR_FIRST")
+    second = manager._get_server("DETECTOR_SECOND")
+    original_config["OPTION"]["window"] = 10  # Caller-side mutation cannot replace captured settings.
+    first.exitcode = -9
+    with mock.patch.object(manager, "_create_server", return_value=None) as failed_start:
+      self.assertIsNone(manager.maybe_start_server("DETECTOR", inprocess=True))
+      self.assertEqual(failed_start.call_args.kwargs["server_name"], "DETECTOR_FIRST")
+    self.assertEqual(manager.maybe_start_server("DETECTOR", inprocess=True), "DETECTOR")
+    replacement = manager._get_server("DETECTOR")
+    self.assertIsNot(replacement, first)
+    self.assertFalse(replacement.inprocess)  # The query's fallback mode is ignored for recovery.
+    self.assertEqual(replacement.kwargs["upstream_config"]["MODEL_NAME"], "first-weights")
+    self.assertEqual(replacement.kwargs["upstream_config"]["OPTION"], {"window": 2})
+    self.assertEqual(manager._servers["DETECTOR_FIRST"][_SM.IDLE_TIMEOUT], 360000)
+    self.assertIs(manager._get_server("DETECTOR_SECOND"), second)
+
+    # Successful startup clears the failure budget. New explicit config supersedes the old one.
+    manager.maybe_start_server(("DETECTOR", "first"), upstream_config={"MODEL_NAME": "new-weights"})
+    replacement.exitcode = -9
+    with mock.patch.object(manager, "_create_server", return_value=None):
+      self.assertIsNone(manager.maybe_start_server("DETECTOR"))
+    manager.maybe_start_server("DETECTOR")
+    self.assertEqual(manager._get_server("DETECTOR").kwargs["upstream_config"]["MODEL_NAME"], "new-weights")
+    manager.stop_server(("DETECTOR", "first"))
+    self.assertEqual(manager.maybe_start_server(("DETECTOR", "first")), "DETECTOR_FIRST")
+    self.assertNotIn("MODEL_NAME", manager._get_server("DETECTOR_FIRST").kwargs["upstream_config"])
+    manager.stop_all_servers()
+
+  def test_repeated_start_failure_keeps_node_available(self):
+    """Leave one failed model unavailable without raising into the node loop.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_repeated_start_failure_keeps_node_available').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1})
+    manager._create_notification = mock.Mock()
+    with mock.patch.object(manager, "_create_server", return_value=None):
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      # The model remains retryable after crossing the reporting threshold.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+    notifications = manager._create_notification.call_args_list
+    self.assertEqual(len(notifications), 3)
+    self.assertEqual(
+      notifications[-1].kwargs["notif_code"],
+      _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,
+    )
+    self.assertIn("keeping it unavailable", notifications[-1].kwargs["msg"])
+
+  def test_planned_stop_retries_only_the_fenced_worker_without_joining(self):
+    """Advance a slow child's grace and retry deadlines without delaying callers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_planned_stop_retries_only_the_fenced_worker_without_joining').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager.maybe_start_server(("DETECTOR", "slow"))
+    manager._assign_server("DETECTOR_OLD", "DETECTOR_SLOW")
+    manager.maybe_start_server("UNRELATED")
+    worker = manager._get_server("DETECTOR_SLOW")
+    unrelated = manager._get_server("UNRELATED")
+    notifications = mock.Mock()
+    worker.kill = mock.Mock()  # First attempts are deferred while the process remains live.
+    clock = mock.Mock(return_value=100)
+    with mock.patch.dict(_ENV, {"monotonic": clock}), mock.patch.object(manager, "_create_notification", notifications):
+      manager._stop_unused_server("DETECTOR_SLOW")
+      self.assertIsNone(manager.maybe_start_server("DETECTOR_OLD"))
+      self.assertIsNone(manager.maybe_start_server(("DETECTOR", "slow")))
+      self.assertNotIn("join", worker.calls)
+      worker.kill.assert_not_called()
+      clock.return_value += _SM.STOP_GRACE_SECONDS
+      manager._advance_planned_cleanup()
+      worker.kill.assert_called_once_with()
+      notifications.assert_not_called()
+      clock.return_value += _SM.STOP_RETRY_SECONDS
+      manager._advance_planned_cleanup()
+      self.assertEqual(worker.kill.call_count, 2)
+      self.assertIn("remains alive after kill", notifications.call_args.kwargs["msg"])
+      clock.return_value += _SM.STOP_RETRY_SECONDS
+      manager._advance_planned_cleanup()
+      self.assertEqual(worker.kill.call_count, 3)
+      notifications.assert_called_once()
+      self.assertNotIn("join", worker.calls)
+      self.assertEqual(unrelated.calls, ["start"])
+      worker.exitcode = -9  # Only an exited process can release the reserved names.
+      manager._advance_planned_cleanup()
+      self.assertFalse(manager._has_planned_cleanup("DETECTOR_OLD"))
+    manager.stop_all_servers()
 
   def allocate(self, manager):
     """Register cleanup before returning a production allocation to a test."""

@@ -2601,15 +2601,25 @@ class Orchestrator(DecentrAIObject,
     return dct_servers_inputs
 
   def maybe_start_serving_processes(self, warmup=False, in_use_ai_engines=None):
-    """
-    Main loop step:
-      Starts employed serving processes
-    Args:
-      warmup: bool - if True, the serving processes from auto_warmups are started
-      in_use_ai_engines: set - set of AI engines that are currently in use
-        - if None, nothing happens
-        - if not None, some not in use AI engines are stopped
+    """Start serving workers and refresh ownership during the main loop.
 
+    A warmup starts workers without giving them a persistent business owner.
+
+    Parameters
+    ----------
+    warmup : bool, optional
+      Start the configured automatic warmups instead of business engines.
+    in_use_ai_engines : set or None, optional
+      Handles required by the current business instances. When supplied, close
+      workers that opt in to immediate shutdown with no live owner.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> orchestrator.maybe_start_serving_processes(in_use_ai_engines=engines)
     """
 
     dct_serving_processes_startup_params = {}
@@ -2627,44 +2637,33 @@ class Orchestrator(DecentrAIObject,
     #endif
 
     for name, upstream_params in dct_ai_engines.items():
-      # now we should prepare serving process config using biz plugin STARTUP_AI_ENGINE_PARAMS
-      dct_upstream_config = {**upstream_params}
-      # TODO:
-      #   all ai_engine relatd stuff should be moved to Serving Manager
+      # Use the same handle as inference, including any model instance ID.
       server_name = get_serving_process_given_ai_engine(ai_engine=name)
-      
-      if False:
-        # Ai Engine config should not be used here as this will invalidate the configuration
-        # chain that is supposed to be default_serving_config -> ai_engine -> serving_env -> biz_plugin
-        # **** this was left intentionaly for documentation purposes ****
-        ai_engine_params = get_params_given_ai_engine(ai_engine=name)
-        dct_upstream_config = {**ai_engine_params, **dct_upstream_config}
-      # end ai-engine config params
-      
-      dct_serving_processes_startup_params[server_name] = dct_upstream_config
-    #endfor
-    servers = list(dct_serving_processes_startup_params.keys())
-    for server_name in servers:
-      upstream_params = dct_serving_processes_startup_params[server_name]
+      # Only the collector timeout participates in startup; other engine PARAMS belong to inference.
+      engine_idle_timeout = get_params_given_ai_engine(name).get(ct.SERVING.SERVER_COLLECTOR_TIMEDELTA)
+      # Keep the existing startup order for consumers sharing an exact handle.
+      dct_serving_processes_startup_params[server_name] = (upstream_params, engine_idle_timeout)
+
+    for server_name, (upstream_params, engine_idle_timeout) in dct_serving_processes_startup_params.items():
       self.__loop_stage = '3.serving.start.' + str(server_name)
       self._serving_manager.maybe_start_server(
         server_name,
         upstream_config=upstream_params,
         inprocess=self.in_process_serving,
+        engine_idle_timeout=engine_idle_timeout,
       )
-    #endfor
-    if in_use_ai_engines is not None:
-      server_names = self.serving_manager.get_active_server_names()
-      in_use_ai_engines = [
-        self.serving_manager.get_server_name(ai_engine_name) for ai_engine_name in in_use_ai_engines
-      ]
-      for server_name in server_names:
-        if server_name not in in_use_ai_engines:
+
+    if not warmup:
+      # Keep logical handles so changes in alias coverage are visible to the collector.
+      live_handles = dct_serving_processes_startup_params if in_use_ai_engines is None else (
+        get_serving_process_given_ai_engine(name) for name in in_use_ai_engines
+      )
+      self._serving_manager.set_live_servers(live_handles)
+      if in_use_ai_engines is not None:
+        # CLOSE_IF_UNUSED applies to physical workers with no current owner.
+        for server_name in self._serving_manager.get_unused_server_names():
           self.__loop_stage = '3.serving.stop.' + str(server_name)
           self._serving_manager.maybe_stop_unused_server(server_name)
-        # endif server not in use
-      # endfor servers
-    # endif in_use_ai_engines provided
     return
 
   def run_serving_manager(self, dct_servers_inputs):

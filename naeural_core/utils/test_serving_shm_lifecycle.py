@@ -433,13 +433,20 @@ class ServingShmLifecycleTests(unittest.TestCase):
     """
     manager = _manager({_SM.SERVING_MAX_TRIES: 1})
     manager._create_notification = mock.Mock()
-    with mock.patch.object(manager, "_create_server", return_value=None):
+    clock = mock.Mock(return_value=100)
+    with mock.patch.object(manager, "_create_server", return_value=None) as create_server, \
+         mock.patch.dict(_ENV, {"monotonic": clock}):
       self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
       self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
-      # The model remains retryable after crossing the reporting threshold.
+      # The node loop does not repeatedly attempt an unhealthy optional model.
       self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(create_server.call_count, 2)
+      clock.return_value += _SM.START_RETRY_SECONDS
+      # The model remains retryable after a bounded, code-owned cooldown.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(create_server.call_count, 3)
     notifications = manager._create_notification.call_args_list
-    self.assertEqual(len(notifications), 3)
+    self.assertEqual(len(notifications), 2)
     self.assertEqual(
       notifications[-1].kwargs["notif_code"],
       _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,

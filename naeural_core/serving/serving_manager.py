@@ -81,6 +81,7 @@ class SMConst:
   
   SERVING_MAX_TRIES = "SERVING_MAX_TRIES"
   SERVING_MAX_TRIES_DEFAULT = 5
+  START_RETRY_SECONDS = 60
   
   
 def get_raw_server(log, server_name):
@@ -211,6 +212,7 @@ class ServingManager(Manager):
     self._collector_call_counter = 0
     self.__cmd_count = 0
     self.__server_failures = defaultdict(lambda : 0)
+    self._server_retry_after = {}
     self._server_names = server_names
     self.inprocess_predict = None
     self._main_tid = threading.get_ident()
@@ -1610,6 +1612,9 @@ class ServingManager(Manager):
         self._advance_planned_cleanup()
         if self._has_planned_cleanup(server_name) or self._has_planned_cleanup(worker_name):
           return None  # A still-retiring generation has exclusive ownership of these handles.
+      retry_after = self._server_retry_after.get(worker_name)
+      if retry_after is not None and monotonic() < retry_after:
+        return None  # A failed optional model must not stall every node loop while unhealthy.
       self.P("`maybe_start_server`: '{}' server NOT available. Attempting to start server...".format(
         worker_name), color='y')
       settings = self._restart_settings.setdefault(
@@ -1625,14 +1630,18 @@ class ServingManager(Manager):
           # retry after the underlying resource or model problem is repaired.
           msg = "Serving process creation failed for {} multiple times; keeping it unavailable.".format(worker_name)
           self.P(msg, color='r')
-          self._create_notification(
-            notif=ct.STATUS_TYPE.STATUS_EXCEPTION,          
-            notif_code=ct.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,
-            failed_ai_server=worker_name,
-            msg=msg,
-            displayed=True,
-            ct=ct,
-          )
+          max_tries = self.cfg_serving_environment.get(
+            SMConst.SERVING_MAX_TRIES, SMConst.SERVING_MAX_TRIES_DEFAULT)
+          if self.__server_failures[worker_name] == max_tries + 1:
+            self._create_notification(
+              notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
+              notif_code=ct.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,
+              failed_ai_server=worker_name,
+              msg=msg,
+              displayed=True,
+              ct=ct,
+            )
+          self._server_retry_after[worker_name] = monotonic() + SMConst.START_RETRY_SECONDS
           return None
         msg = "Serving process creation failed for {}!".format(worker_name)
         self.P(msg, color='r')
@@ -1647,6 +1656,7 @@ class ServingManager(Manager):
       #endif
 
       self.__server_failures.pop(worker_name, None)  # Only consecutive startup failures count.
+      self._server_retry_after.pop(worker_name, None)
       for alias, physical in list(self._restart_aliases.items()):
         if physical == worker_name and alias not in self._servers:
           del self._restart_aliases[alias]  # The new configuration may drop previously covered names.
@@ -1769,6 +1779,7 @@ class ServingManager(Manager):
     """
     self._restart_settings.pop(server_name, None)
     self.__server_failures.pop(server_name, None)
+    self._server_retry_after.pop(server_name, None)
     for alias, physical in list(self._restart_aliases.items()):
       if physical == server_name and alias not in self._servers:
         del self._restart_aliases[alias]  # Keep live routing until the worker is detached.
@@ -1858,6 +1869,7 @@ class ServingManager(Manager):
     self._restart_settings.clear()
     self._restart_aliases.clear()
     self.__server_failures.clear()
+    self._server_retry_after.clear()
     if first_error is not None:
       raise first_error
     gpu_info2 = self.log.gpu_info()

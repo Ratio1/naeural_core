@@ -226,9 +226,9 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
 ## Serving and training
 
 - Repeated startup failure leaves only that serving worker unavailable. It emits the existing
-  high-severity serving notification and remains retryable on later loop passes; it must not raise
-  into the orchestrator or restart the shared Edge node. Successful startup clears the consecutive
-  failure count.
+  high-severity serving notification once and remains retryable after a 60-second code-owned
+  cooldown; it must not raise into the orchestrator, restart the shared Edge node or stall every
+  node loop. Successful startup clears the consecutive failure count and cooldown.
 
 - A heartbeat collects one GPU observation and reuses it for payload, device
   selection and performance text; there is no cross-heartbeat cache. Empty or

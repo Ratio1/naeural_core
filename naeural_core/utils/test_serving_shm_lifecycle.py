@@ -164,6 +164,7 @@ _Manager = _source_class("serving/serving_manager.py", "ServingManager", {
   "__init__", "startup", "get_server_name", "get_comm_method", "_create_server",
   "_create_serving_shm", "_release_server_resources", "_record_shm_failure",
   "_retry_pending_cleanup", "_has_planned_cleanup", "_server_collector_timedelta", "_resolve_idle_timeout",
+  "_forget_restart",
   "_shm_summary_lines", "_shm_inventory_lines", "_cleanup_server", "stop_server",
   "stop_all_servers",
   "_get_server", "is_covered_by", "get_active_servers", "get_diagnostic_server_name",
@@ -312,7 +313,8 @@ class ServingShmLifecycleTests(unittest.TestCase):
     key = _CT.SERVING.SERVER_COLLECTOR_TIMEDELTA
     unset = object()  # Distinguish an absent key from an explicit null.
     cases = (
-      (8, 7, 6, 5, 8), (unset, 7, 6, 5, 7), (unset, None, 6, 5, 6),
+      (8, 7, 6, 5, 8), (unset, 7, 6, 5, 5), (unset, None, 6, 5, 5),
+      (unset, 7, 6, unset, 7), (unset, None, 6, unset, 6),
       (unset, None, unset, 5, 5), (None, float('inf'), 'bad', 5, 5),
       (True, -1, float('nan'), False, 3600), (0, 7, 6, 5, 0),
     )

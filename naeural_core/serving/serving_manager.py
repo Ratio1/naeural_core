@@ -1620,8 +1620,10 @@ class ServingManager(Manager):
       if result is None or result not in self._servers:
         self.__server_failures[worker_name] += 1
         if self.__server_failures[worker_name] > self.cfg_serving_environment.get(SMConst.SERVING_MAX_TRIES, SMConst.SERVING_MAX_TRIES_DEFAULT):
-          # TODO: should this be a fatal error or should the node keep working?
-          msg = "FATAL ERROR: Serving process creation failed for {} multiple times!".format(worker_name)
+          # A model is an optional worker boundary. Keep the node and unrelated
+          # pipelines alive when one model cannot start; later loop passes may
+          # retry after the underlying resource or model problem is repaired.
+          msg = "Serving process creation failed for {} multiple times; keeping it unavailable.".format(worker_name)
           self.P(msg, color='r')
           self._create_notification(
             notif=ct.STATUS_TYPE.STATUS_EXCEPTION,          
@@ -1631,8 +1633,7 @@ class ServingManager(Manager):
             displayed=True,
             ct=ct,
           )
-          self.P("Serving failure will generate a system shutdown!", color='r', boxed=True)
-          raise ValueError(msg)        
+          return None
         msg = "Serving process creation failed for {}!".format(worker_name)
         self.P(msg, color='r')
         self._create_notification(

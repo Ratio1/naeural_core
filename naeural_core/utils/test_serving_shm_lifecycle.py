@@ -416,6 +416,36 @@ class ServingShmLifecycleTests(unittest.TestCase):
     self.assertNotIn("MODEL_NAME", manager._get_server("DETECTOR_FIRST").kwargs["upstream_config"])
     manager.stop_all_servers()
 
+  def test_repeated_start_failure_keeps_node_available(self):
+    """Leave one failed model unavailable without raising into the node loop.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_repeated_start_failure_keeps_node_available').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1})
+    manager._create_notification = mock.Mock()
+    with mock.patch.object(manager, "_create_server", return_value=None):
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      # The model remains retryable after crossing the reporting threshold.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+    notifications = manager._create_notification.call_args_list
+    self.assertEqual(len(notifications), 3)
+    self.assertEqual(
+      notifications[-1].kwargs["notif_code"],
+      _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,
+    )
+    self.assertIn("keeping it unavailable", notifications[-1].kwargs["msg"])
+
   def test_planned_stop_retries_only_the_fenced_worker_without_joining(self):
     """Advance a slow child's grace and retry deadlines without delaying callers.
 

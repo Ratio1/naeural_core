@@ -2601,15 +2601,25 @@ class Orchestrator(DecentrAIObject,
     return dct_servers_inputs
 
   def maybe_start_serving_processes(self, warmup=False, in_use_ai_engines=None):
-    """
-    Main loop step:
-      Starts employed serving processes
-    Args:
-      warmup: bool - if True, the serving processes from auto_warmups are started
-      in_use_ai_engines: set - set of AI engines that are currently in use
-        - if None, nothing happens
-        - if not None, some not in use AI engines are stopped
+    """Start serving workers and refresh ownership during the main loop.
 
+    A warmup starts workers without giving them a persistent business owner.
+
+    Parameters
+    ----------
+    warmup : bool, optional
+      Start the configured automatic warmups instead of business engines.
+    in_use_ai_engines : set or None, optional
+      Handles required by the current business instances. When supplied, close
+      workers that opt in to immediate shutdown with no live owner.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> orchestrator.maybe_start_serving_processes(in_use_ai_engines=engines)
     """
 
     dct_serving_processes_startup_params = {}
@@ -2627,44 +2637,33 @@ class Orchestrator(DecentrAIObject,
     #endif
 
     for name, upstream_params in dct_ai_engines.items():
-      # now we should prepare serving process config using biz plugin STARTUP_AI_ENGINE_PARAMS
-      dct_upstream_config = {**upstream_params}
-      # TODO:
-      #   all ai_engine relatd stuff should be moved to Serving Manager
+      # Use the same handle as inference, including any model instance ID.
       server_name = get_serving_process_given_ai_engine(ai_engine=name)
-      
-      if False:
-        # Ai Engine config should not be used here as this will invalidate the configuration
-        # chain that is supposed to be default_serving_config -> ai_engine -> serving_env -> biz_plugin
-        # **** this was left intentionaly for documentation purposes ****
-        ai_engine_params = get_params_given_ai_engine(ai_engine=name)
-        dct_upstream_config = {**ai_engine_params, **dct_upstream_config}
-      # end ai-engine config params
-      
-      dct_serving_processes_startup_params[server_name] = dct_upstream_config
-    #endfor
-    servers = list(dct_serving_processes_startup_params.keys())
-    for server_name in servers:
-      upstream_params = dct_serving_processes_startup_params[server_name]
+      # Only the collector timeout participates in startup; other engine PARAMS belong to inference.
+      engine_idle_timeout = get_params_given_ai_engine(name).get(ct.SERVING.SERVER_COLLECTOR_TIMEDELTA)
+      # Keep the existing startup order for consumers sharing an exact handle.
+      dct_serving_processes_startup_params[server_name] = (upstream_params, engine_idle_timeout)
+
+    for server_name, (upstream_params, engine_idle_timeout) in dct_serving_processes_startup_params.items():
       self.__loop_stage = '3.serving.start.' + str(server_name)
       self._serving_manager.maybe_start_server(
         server_name,
         upstream_config=upstream_params,
         inprocess=self.in_process_serving,
+        engine_idle_timeout=engine_idle_timeout,
       )
-    #endfor
-    if in_use_ai_engines is not None:
-      server_names = self.serving_manager.get_active_server_names()
-      in_use_ai_engines = [
-        self.serving_manager.get_server_name(ai_engine_name) for ai_engine_name in in_use_ai_engines
-      ]
-      for server_name in server_names:
-        if server_name not in in_use_ai_engines:
+
+    if not warmup:
+      # Keep logical handles so changes in alias coverage are visible to the collector.
+      live_handles = dct_serving_processes_startup_params if in_use_ai_engines is None else (
+        get_serving_process_given_ai_engine(name) for name in in_use_ai_engines
+      )
+      self._serving_manager.set_live_servers(live_handles)
+      if in_use_ai_engines is not None:
+        # CLOSE_IF_UNUSED applies to physical workers with no current owner.
+        for server_name in self._serving_manager.get_unused_server_names():
           self.__loop_stage = '3.serving.stop.' + str(server_name)
           self._serving_manager.maybe_stop_unused_server(server_name)
-        # endif server not in use
-      # endfor servers
-    # endif in_use_ai_engines provided
     return
 
   def run_serving_manager(self, dct_servers_inputs):
@@ -2872,11 +2871,146 @@ class Orchestrator(DecentrAIObject,
     self.P(f"WORK_OFFLINE enabled; reconnect attempts: {attempts_str}", color='r')
     return
 
-  def _save_exception_main_loop_state(self, txt, **save_kwargs):
+  def _exception_state_metadata(self, value, depth=0):
+    """Describe runtime data without persisting payload or inference content.
+
+    Parameters
+    ----------
+    value : object
+      Runtime input, output or payload container.
+    depth : int, optional
+      Current bounded traversal depth.
+
+    Returns
+    -------
+    dict
+      Type, cardinality and array-shape metadata without scalar values or
+      dictionary keys.
+    """
+    summary = {'type': type(value).__name__[:64]}
+    if isinstance(value, np.ndarray):
+      summary['shape'] = tuple(int(size) for size in value.shape[:8])
+      summary['dtype'] = str(value.dtype)[:32]
+      return summary
+    if type(value) in (str, bytes, bytearray):
+      summary['length'] = len(value)
+      return summary
+    if depth >= 3:
+      return summary
+    if type(value) is dict:
+      count = len(value)
+      items = []
+      for index, item in enumerate(value.items()):
+        if index >= 16:
+          break
+        items.append(item)
+      summary['count'] = count
+      summary['truncated'] = count > 16
+      summary['items'] = [
+        {
+          'key_type': type(key).__name__[:64],
+          'value': self._exception_state_metadata(item, depth + 1),
+        }
+        for key, item in items[:16]
+      ]
+    elif type(value) in (list, tuple, deque):
+      count = len(value)
+      items = []
+      for index, item in enumerate(value):
+        if index >= 16:
+          break
+        items.append(item)
+      summary['count'] = count
+      summary['truncated'] = count > 16
+      summary['items'] = [
+        self._exception_state_metadata(item, depth + 1)
+        for item in items[:16]
+      ]
+    elif type(value) in (set, frozenset):
+      summary['count'] = len(value)
+    return summary
+
+  def _main_loop_exception_summary(self, exc):
+    """Build content-free exception evidence for logs and crash artifacts.
+
+    Parameters
+    ----------
+    exc : BaseException
+      Main-loop failure. Its message and traceback source lines are omitted.
+
+    Returns
+    -------
+    dict
+      Bounded exception class, loop stage and frame locations.
+    """
+    safe = lambda value, limit: re.sub(r'[^A-Za-z0-9_.-]', '_', str(value))[:limit]
+    frames = traceback.extract_tb(exc.__traceback__, limit=16)
+    return {
+      'type': safe(type(exc).__name__, 96),
+      'stage': safe(getattr(self, '_Orchestrator__loop_stage', 'unknown'), 128),
+      'frames': [
+        {
+          'file': safe(os.path.basename(frame.filename), 128),
+          'line': int(frame.lineno),
+          'function': safe(frame.name, 128),
+        }
+        for frame in frames
+      ],
+    }
+
+  def _private_serving_redaction_active(self):
+    """Fail closed when actual serving-profile privacy cannot be established.
+
+    Returns
+    -------
+    bool
+      Whether object graph diagnostics must remain disabled.
+    """
+    manager = getattr(self, '_serving_manager', None)
+    if manager is None:
+      return False
+    try:
+      return manager.private_content_redaction_active()
+    except Exception:
+      return True
+
+  def _save_exception_main_loop_state(self, txt, exception_summary=None, **save_kwargs):
+    """Persist bounded failure evidence without runtime content values.
+
+    Pipeline configuration is already canonical and redacted. Per-lap capture,
+    serving, business and outbound payload objects are replaced by structural
+    metadata before serialization.
+    """
+    private_runtime_fields = (
+      'captures_data_metadata', 'dct_servers_inputs', 'dct_servers_outputs',
+      'dct_business_inputs', 'payloads',
+    )
+    # ``txt`` remains in the call contract for compatibility, but may contain
+    # request data through an exception message and is never persisted.
+    save_kwargs = dict(save_kwargs)
+    for field in private_runtime_fields:
+      if field in save_kwargs:
+        save_kwargs[field] = self._exception_state_metadata(save_kwargs[field])
+    if not isinstance(exception_summary, dict):
+      exception_summary = {'type': 'Exception', 'stage': 'unknown', 'frames': []}
+    safe_exception = {
+      'type': re.sub(r'[^A-Za-z0-9_.-]', '_', str(exception_summary.get('type', 'Exception')))[:96],
+      'stage': re.sub(r'[^A-Za-z0-9_.-]', '_', str(exception_summary.get('stage', 'unknown')))[:128],
+      'frames': [],
+    }
+    for frame in exception_summary.get('frames', [])[:16]:
+      if not isinstance(frame, dict):
+        continue
+      safe_exception['frames'].append({
+        'file': re.sub(r'[^A-Za-z0-9_.-]', '_', str(frame.get('file', 'unknown')))[:128],
+        'line': int(frame.get('line', 0)) if isinstance(frame.get('line', 0), int) else 0,
+        'function': re.sub(r'[^A-Za-z0-9_.-]', '_', str(frame.get('function', 'unknown')))[:128],
+      })
+    save_kwargs['exception'] = safe_exception
     fn = '{}_main_loop_exception'.format(self.log.now_str())
     self.log.save_pickle_to_output(data=save_kwargs, fn=fn + '.pickle', subfolder_path='main_loop_exceptions')
     with open(os.path.join(self.log.get_output_folder(), fn + '.txt'), 'w') as fhandle:
-      fhandle.write(txt)
+      fhandle.write(json.dumps(safe_exception, sort_keys=True))
     return
 
   def asynchronous_communication(self):
@@ -3378,10 +3512,11 @@ class Orchestrator(DecentrAIObject,
           save_top_only=False,
           top=100,
         )
-    except:
+    except BaseException as exc:
       return_code = ct.CODE_EXCEPTION
-      exception_text = traceback.format_exc()
-      self.P('Exception in main loop: {}'.format(exception_text), color='r')
+      exception_summary = self._main_loop_exception_summary(exc)
+      self.P('Exception in main loop: {}'.format(
+        json.dumps(exception_summary, sort_keys=True)), color='r')
       if check_ram_on_shutdown:
         self._save_object_tree(
           fn='obj_mem_mainloop_exception.txt',
@@ -3390,7 +3525,8 @@ class Orchestrator(DecentrAIObject,
         )      
       self._maybe_exception_stop()
       self._save_exception_main_loop_state(
-        exception_text,
+        '',
+        exception_summary=exception_summary,
         captures_data_metadata=captures_data_metadata,
         dct_servers_inputs=dct_servers_inputs,
         dct_servers_outputs=dct_servers_outputs,

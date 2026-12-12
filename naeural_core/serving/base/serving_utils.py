@@ -37,6 +37,27 @@ class CommEngine():
     elif 'queue' in self.__type:
       self.__comm[0].put(data)
     return
+
+  def send_nowait(self, data):
+    """Submit a control message without waiting for space in a worker queue.
+
+    Parameters
+    ----------
+    data : object
+      The serving command envelope.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> comm.send_nowait({'TYPE': 'STOP'})
+    """
+    if 'queue' in self.__type:
+      self.__comm[0].put_nowait(data)  # The manager will escalate a stuck worker without delaying inference.
+    else:
+      self.send(data)  # Pipe transports use their existing control-message path.
   
   def recv(self):
     res = None

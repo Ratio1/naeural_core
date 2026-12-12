@@ -1248,6 +1248,24 @@ class BusinessManager(Manager):
     return dct_instances_details
 
   def fetch_ai_engines(self):
+    """Refresh serving startup and inference routing for live plugin instances.
+
+    A registered instance can be finished or in the process of deallocation.
+    Operator-paused instances resume ownership when their configuration allows it.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    set
+      AI engine handles currently required by live instances.
+
+    Examples
+    --------
+    >>> in_use_ai_engines = business_manager.fetch_ai_engines()
+    """
     self.dct_serving_processes_details = {}
     self.dct_serving_processes_startup_params = {}
     currently_used_ai_engines = set()
@@ -1256,6 +1274,10 @@ class BusinessManager(Manager):
       plugin = self._dct_current_instances[instance_hash]
       ai_engine = plugin.cfg_ai_engine
       if ai_engine is None:
+        continue
+      # Finished, draining and operator-paused plugins cannot claim new inference work.
+      if (plugin.done_loop or instance_hash in self._dct_stop_timings
+          or instance_config.get('FORCED_PAUSE') or instance_config.get('DISABLED')):
         continue
 
       # this config params go into serving process overall inputs

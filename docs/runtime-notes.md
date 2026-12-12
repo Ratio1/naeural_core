@@ -266,6 +266,12 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   Run `python naeural_core/core_logging/logger_mixins/test_gpu_mixin.py` for this contract.
 - Serving handles keep `MODEL_INSTANCE_ID`, so one serving class can run several model instances
   as separate servers on the same node.
+- Prediction restarts an unexpectedly exited physical worker using its saved startup settings, including
+  when the request uses a covered alias. A deliberate stop discards those settings. Planned child
+  stops reserve the old handles until process and IPC cleanup completes.
+- Live consumers keep their serving worker warm. For an unused worker, the effective idle timeout is
+  chosen at startup in this order: explicit instance startup, explicit node serving environment,
+  AI-engine default, model default, then 3,600 seconds.
 - The `structured` training signature takes `INPUT_FIELDS`, `OUTPUT_FIELDS`, `TASK_MATRIX`,
   `EXPORT_FORMATS`, `ALLOW_NESTED_INPUTS` and `ALLOW_NESTED_OUTPUTS`. It derives vocab and schema from
   the train split, requires TorchScript export, attempts GGUF (which may end blocked) and emits

@@ -453,6 +453,13 @@ class ServingShmLifecycleTests(unittest.TestCase):
     )
     self.assertIn("keeping it unavailable", notifications[-1].kwargs["msg"])
 
+    # A later successful generation clears both the retry fence and failure budget.
+    clock.return_value += _SM.START_RETRY_SECONDS
+    self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    manager.stop_all_servers()
+
   def test_planned_stop_retries_only_the_fenced_worker_without_joining(self):
     """Advance a slow child's grace and retry deadlines without delaying callers.
 

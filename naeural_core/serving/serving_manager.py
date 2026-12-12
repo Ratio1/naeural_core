@@ -1591,6 +1591,7 @@ class ServingManager(Manager):
     server_name = self.get_server_name(server_name) # this constructs the instance name that can be <SERVING>_<INSTANCE>
     worker_name = self._restart_aliases.get(server_name, server_name)  # Restart the coverer on alias demand.
     entry = self._servers.get(worker_name)
+    cleanup_failed = False
     if worker_name == server_name and (upstream_config is not None or engine_idle_timeout is not None):
       # Explicit configuration (including an empty mapping) replaces stale inputs for the next start.
       previous = self._restart_settings.get(worker_name, {})
@@ -1601,13 +1602,22 @@ class ServingManager(Manager):
     if entry is not None and not entry[SMConst.SERVER].inprocess:
       exit_code = entry[SMConst.SERVER].exitcode
       if exit_code is not None:
+        retry_after = self._server_retry_after.get(worker_name)
+        if retry_after is not None and monotonic() < retry_after:
+          return None  # Do not retry failed cleanup on every shared node loop.
         # A quiet, live consumer still needs its worker replaced after an unexpected exit.
         msg = f"Serving process '{worker_name}' exited unexpectedly with code {exit_code}."
         self.P(msg, color='r')
         self._create_notification(notif=ct.NOTIFICATION_TYPE.STATUS_EXCEPTION, msg=msg)
-        self._cleanup_server(worker_name)
+        try:
+          self._cleanup_server(worker_name)
+        except Exception:
+          # Cleanup retains unfinished ownership. Account for the unavailable
+          # optional worker below without exposing exception content or
+          # starting a replacement over resources that may still be owned.
+          cleanup_failed = True
         worker_name = self._restart_aliases.get(server_name, server_name)
-    if server_name not in self._servers:
+    if cleanup_failed or server_name not in self._servers:
       if self._has_planned_cleanup(server_name) or self._has_planned_cleanup(worker_name):
         self._advance_planned_cleanup()
         if self._has_planned_cleanup(server_name) or self._has_planned_cleanup(worker_name):
@@ -1615,13 +1625,28 @@ class ServingManager(Manager):
       retry_after = self._server_retry_after.get(worker_name)
       if retry_after is not None and monotonic() < retry_after:
         return None  # A failed optional model must not stall every node loop while unhealthy.
+      if not cleanup_failed and worker_name in self._pending_cleanup:
+        try:
+          self._retry_pending_cleanup(worker_name)
+        except Exception:
+          # A previous generation still owns at least one resource. Keep it
+          # fenced and account for the retry below; never overlap generations.
+          cleanup_failed = True
       self.P("`maybe_start_server`: '{}' server NOT available. Attempting to start server...".format(
         worker_name), color='y')
       settings = self._restart_settings.setdefault(
         worker_name, dict(server_class_name=server_class_name, upstream_config=None,
                           inprocess=inprocess, engine_idle_timeout=None))
       # Start from an independent copy so a serving constructor cannot change the retry settings.
-      result = self._create_server(server_name=worker_name, **deepcopy(settings))
+      try:
+        result = None if cleanup_failed else self._create_server(
+          server_name=worker_name, **deepcopy(settings))
+      except Exception:
+        # Model loading, IPC and retained-cleanup retries are optional-worker
+        # boundaries. Keep exception content out of logs and use the same
+        # bounded failure path as a failed handshake. Process-control
+        # BaseExceptions still escape.
+        result = None
       if result is None or result not in self._servers:
         self.__server_failures[worker_name] += 1
         if self.__server_failures[worker_name] > self.cfg_serving_environment.get(SMConst.SERVING_MAX_TRIES, SMConst.SERVING_MAX_TRIES_DEFAULT):
@@ -2428,6 +2453,55 @@ class ServingManager(Manager):
   
   def get_active_server_names(self):
     return list(self._servers.keys())
+
+  def get_server_capability(self, server_name, capability):
+    """Read one allowlisted code-owned capability from the actual worker.
+
+    Parameters
+    ----------
+    server_name : str or tuple
+      Active physical or covered serving handle.
+    capability : str
+      Capability name. Arbitrary worker attributes are never exposed.
+
+    Returns
+    -------
+    int or None
+      Exact supported marker value, otherwise ``None`` so callers fail closed.
+
+    Examples
+    --------
+    >>> manager.get_server_capability('MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION')
+    1
+    """
+    if capability != 'PRIVATE_SERVING_FAILURE_REDACTION':
+      return None
+    worker = self._get_server(server_name)
+    value = getattr(worker, capability, None) if worker is not None else None
+    return value if type(value) is int and value == 1 else None
+
+  def private_content_redaction_active(self):
+    """Check actual workers for a content-redacted serving profile.
+
+    Returns
+    -------
+    bool
+      Whether any physical worker enables ``REDACT_CONTENT_LOGS``. A worker
+      with the new capability but unavailable configuration fails closed.
+    """
+    seen = set()
+    for entry in self._servers.values():
+      worker = entry.get(SMConst.SERVER)
+      if worker is None or id(worker) in seen:
+        continue
+      seen.add(id(worker))
+      config = getattr(worker, 'config_model', None)
+      if isinstance(config, dict) and config.get('REDACT_CONTENT_LOGS') is True:
+        return True
+      marker = getattr(worker, 'PRIVATE_SERVING_FAILURE_REDACTION', None)
+      if marker == 1 and not isinstance(config, dict):
+        return True
+    return False
 
   def get_active_servers(self, show=True, color='b', shm_context='snapshot'):
     """Return unchanged heartbeat rows and optionally print serving/SHM state.

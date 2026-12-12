@@ -172,13 +172,14 @@ _Manager = _source_class("serving/serving_manager.py", "ServingManager", {
   "_forget_restart", "maybe_start_server", "_stop_unused_server", "_advance_planned_cleanup",
   "_shm_summary_lines", "_shm_inventory_lines", "_cleanup_server", "stop_server",
   "stop_all_servers",
-  "_get_server", "is_covered_by", "get_active_servers", "get_diagnostic_server_name",
+  "_get_server", "is_covered_by", "get_active_servers", "get_server_capability",
+  "private_content_redaction_active", "get_diagnostic_server_name",
   "_send_message", "_assign_server", "_check_equal_servers", "_maybe_complete_servers",
   "set_live_servers", "get_unused_server_names",
 }, _ENV, base=_RuntimeBase)
 _WORKER_ENV = dict(_ENV)
 _Worker = _source_class("serving/base/base_serving_process.py", "ModelServingProcess", {
-  "create_numpy_shared_memory", "run", "_get_message",
+  "create_numpy_shared_memory", "run", "_get_message", "_serving_exception_text",
 }, _WORKER_ENV)
 
 
@@ -199,6 +200,8 @@ class _Comm:
 
 class _Process:
   """Expose a model-process boundary with independently failing operations."""
+
+  PRIVATE_SERVING_FAILURE_REDACTION = 1
 
   def __init__(self, **kwargs):
     self.kwargs = kwargs
@@ -299,6 +302,32 @@ def _blocked_cleanup_child(ready, release):
 
 class ServingShmLifecycleTests(unittest.TestCase):
   """Pin creation ownership, minimum capacity and cleanup under failed startup."""
+
+  def test_capability_query_attests_actual_worker_and_is_allowlisted(self):
+    """Fail closed for absent workers, partial builds and arbitrary attributes."""
+    manager = _manager()
+    manager.maybe_start_server('PRIVATE_MODEL')
+    self.assertEqual(manager.get_server_capability(
+      'PRIVATE_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'), 1)
+    self.assertIsNone(manager.get_server_capability('PRIVATE_MODEL', 'pid'))
+    self.assertIsNone(manager.get_server_capability(
+      'MISSING_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'))
+    manager._get_server('PRIVATE_MODEL').PRIVATE_SERVING_FAILURE_REDACTION = 0
+    self.assertIsNone(manager.get_server_capability(
+      'PRIVATE_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'))
+    manager.stop_all_servers()
+
+  def test_private_profile_disables_content_inspecting_diagnostics(self):
+    """Detect the actual redacted worker and fail closed without its config."""
+    manager = _manager()
+    manager.maybe_start_server('PRIVATE_MODEL')
+    worker = manager._get_server('PRIVATE_MODEL')
+    self.assertFalse(manager.private_content_redaction_active())
+    worker.config_model['REDACT_CONTENT_LOGS'] = True
+    self.assertTrue(manager.private_content_redaction_active())
+    worker.config_model = None
+    self.assertTrue(manager.private_content_redaction_active())
+    manager.stop_all_servers()
 
   def test_idle_timeout_precedence_at_worker_startup(self):
     """Verify fixed timeout policy in both the registry and child startup.
@@ -458,6 +487,146 @@ class ServingShmLifecycleTests(unittest.TestCase):
     self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
     self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
     self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    manager.stop_all_servers()
+
+  def test_repeated_start_exception_keeps_node_available_and_recovers(self):
+    """Contain ordinary startup exceptions and recover after the retry fence.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_repeated_start_exception_keeps_node_available_and_recovers').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1})
+    manager._create_notification = mock.Mock()
+    clock = mock.Mock(return_value=100)
+    secret = "private-startup-exception-content"
+    with mock.patch.dict(_ENV, {"monotonic": clock}):
+      with mock.patch.object(
+          manager, "_create_server", side_effect=RuntimeError(secret)) as create_server:
+        # Neither ordinary exception reaches the shared node loop.
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        # Further loop passes stay behind the bounded retry fence.
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        self.assertEqual(create_server.call_count, 2)
+
+      fatal = [
+        call for call in manager._create_notification.call_args_list
+        if call.kwargs.get("notif_code") == _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL
+      ]
+      self.assertEqual(len(fatal), 1)
+      self.assertNotIn(secret, repr(manager.log.lines))
+      self.assertNotIn(secret, repr(manager._create_notification.call_args_list))
+      self.assertIn("OPTIONAL_MODEL", manager._server_retry_after)
+
+      # Exactly at the code-owned boundary, a repaired real worker can start.
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    manager.stop_all_servers()
+
+  def test_start_boundary_preserves_process_control_exceptions(self):
+    """Do not turn interpreter-control exceptions into model failures.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_start_boundary_preserves_process_control_exceptions').debug()
+    """
+    for exception in (KeyboardInterrupt(), SystemExit(2)):
+      with self.subTest(exception=type(exception).__name__):
+        manager = _manager()
+        with mock.patch.object(manager, "_create_server", side_effect=exception):
+          with self.assertRaises(type(exception)):
+            manager.maybe_start_server("OPTIONAL_MODEL")
+        self.assertEqual(
+          manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+
+  def test_unexpected_exit_cleanup_failure_is_fenced_and_recovers(self):
+    """Retain failed cleanup without restarting the node or overlapping workers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_unexpected_exit_cleanup_failure_is_fenced_and_recovers').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 0, "COMM_METHOD": "pipe"})
+    manager._create_notification = mock.Mock()
+    self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+    self.assertEqual(manager.maybe_start_server("UNRELATED_MODEL"), "UNRELATED_MODEL")
+    failed_worker = manager._get_server("OPTIONAL_MODEL")
+    unrelated_worker = manager._get_server("UNRELATED_MODEL")
+    failed_comm = manager._servers["OPTIONAL_MODEL"][_SM.COMM]
+    secret = "private-cleanup-exception-content"
+    failed_comm.close_error = OSError(secret)
+    failed_worker.exitcode = 9
+    clock = mock.Mock(return_value=100)
+    original_create = manager._create_server
+    with mock.patch.dict(_ENV, {"monotonic": clock}), \
+         mock.patch.object(manager, "_create_server", wraps=original_create) as create_server:
+      # Cleanup failure is retained, and no replacement overlaps its ownership.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertNotIn("OPTIONAL_MODEL", manager._servers)
+      self.assertIn("OPTIONAL_MODEL", manager._pending_cleanup)
+      self.assertIn(failed_comm, manager._pending_cleanup["OPTIONAL_MODEL"]["comms"])
+      self.assertIs(manager._get_server("UNRELATED_MODEL"), unrelated_worker)
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(failed_comm.calls.count("close"), 1)
+      self.assertEqual(create_server.call_count, 0)
+
+      fatal = [
+        call for call in manager._create_notification.call_args_list
+        if call.kwargs.get("notif_code") == _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL
+      ]
+      self.assertEqual(len(fatal), 1)
+      self.assertNotIn(secret, repr(manager.log.lines))
+      self.assertNotIn(secret, repr(manager._create_notification.call_args_list))
+
+      # Persistent retained cleanup still cannot overlap a new generation.
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertIn("OPTIONAL_MODEL", manager._pending_cleanup)
+      self.assertEqual(failed_comm.calls.count("close"), 2)
+      self.assertEqual(create_server.call_count, 0)
+
+      # Once cleanup can finish, the next boundary permits a fresh worker.
+      failed_comm.close_error = None
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+      self.assertEqual(create_server.call_count, 1)
+
+    self.assertIsNot(manager._get_server("OPTIONAL_MODEL"), failed_worker)
+    self.assertNotIn("OPTIONAL_MODEL", manager._pending_cleanup)
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    self.assertIs(manager._get_server("UNRELATED_MODEL"), unrelated_worker)
     manager.stop_all_servers()
 
   def test_planned_stop_retries_only_the_fenced_worker_without_joining(self):

@@ -228,7 +228,18 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
 - Repeated startup failure leaves only that serving worker unavailable. It emits the existing
   high-severity serving notification once and remains retryable after a 60-second code-owned
   cooldown; it must not raise into the orchestrator, restart the shared Edge node or stall every
-  node loop. Successful startup clears the consecutive failure count and cooldown.
+  node loop. Ordinary startup and unexpected-exit cleanup exceptions use the same policy; retained
+  cleanup ownership fences replacement generations. Successful startup clears the consecutive
+  failure count and cooldown.
+- Serving profiles with `REDACT_CONTENT_LOGS` do not persist prediction error inputs or exception
+  tracebacks, and report only bounded exception-class metadata. Actual workers expose this contract
+  through `get_server_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') == 1`; absent, partial
+  and arbitrary markers fail closed. Ordinary profiles retain their existing error dumps.
+- Main-loop exception artifacts retain bounded runtime type, cardinality, array-shape, stage and
+  code-location metadata. They do not serialize per-lap capture, inference, business or outbound
+  values, dictionary keys, exception messages or traceback source text. Canonical redacted pipeline
+  configuration remains available in the artifact. Object-tree diagnostics are suppressed whenever
+  an actual worker enables content redaction, including memory-alert and exception paths.
 
 - A heartbeat collects one GPU observation and reuses it for payload, device
   selection and performance text; there is no cross-heartbeat cache. Empty or

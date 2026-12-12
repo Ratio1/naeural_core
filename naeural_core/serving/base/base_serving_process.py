@@ -80,6 +80,7 @@ class ModelServingProcess(
   """
 
   CONFIG = _CONFIG
+  PRIVATE_SERVING_FAILURE_REDACTION = 1
   __metaclass__ = abc.ABCMeta
 
   def __init__(self, 
@@ -448,6 +449,20 @@ class ModelServingProcess(
     return
   
   def _dump_error(self, data):
+    """Persist ordinary prediction diagnostics unless content is private.
+
+    Parameters
+    ----------
+    data : object
+      Original inference input. A redacted serving profile never serializes it.
+
+    Returns
+    -------
+    tuple or None
+      Ordinary-profile dump paths, or ``None`` for a redacted profile.
+    """
+    if getattr(self, 'cfg_redact_content_logs', False):
+      return None
     str_err = traceback.format_exc()
     fn_input = self.log.save_pickle(
       data=data, 
@@ -462,6 +477,28 @@ class ModelServingProcess(
     with open(fn_text, "wt") as fp:
       fp.write(str_err)
     return fn_input, fn_text
+
+  def _serving_exception_text(self, exc, context='process'):
+    """Return detailed diagnostics unless the serving profile is content-private.
+
+    Parameters
+    ----------
+    exc : BaseException
+      Active serving failure.
+    context : str, optional
+      Bounded operation label used by the private-profile diagnostic.
+
+    Returns
+    -------
+    str
+      Existing traceback for ordinary profiles, or class-only metadata for a
+      profile with ``REDACT_CONTENT_LOGS`` enabled.
+    """
+    if not getattr(self, 'cfg_redact_content_logs', False):
+      return traceback.format_exc()
+    error_type = re.sub(r'[^A-Za-z0-9_.-]', '_', type(exc).__name__)[:96]
+    safe_context = re.sub(r'[^A-Za-z0-9_.-]', '_', str(context))[:32]
+    return "Private serving {} failed ({}).".format(safe_context, error_type)
   
   def _create_logger(self):
     self.log = Logger(
@@ -729,7 +766,11 @@ class ModelServingProcess(
     if self.TRY_PREDICT:
       try:
         results = self.__predict(dct_picked, **kwargs)
-      except:
+      except Exception as exc:
+        if getattr(self, 'cfg_redact_content_logs', False):
+          # Suppress the original chain: model exceptions may embed the prompt
+          # and run() logs/sends the traceback of this bounded replacement.
+          raise RuntimeError(self._serving_exception_text(exc, 'prediction')) from None
         res = self._dump_error(inputs)
         msg = "Error raised in {}.predict(). Dump prepared. Please see error detailed info here: {}".format(self.__class__.__name__, res)
         raise ValueError(msg)
@@ -894,8 +935,8 @@ class ModelServingProcess(
         # end parent process check
       #endwhile main loop
       self.P("Gracefully closing Model Server '{}'".format(self.server_name), color='r')
-    except:
-      str_except = traceback.format_exc()
+    except Exception as exc:
+      str_except = self._serving_exception_text(exc)
       if self._startup_failure:
         _error = 'STARTUP_FAILURE'
       else:

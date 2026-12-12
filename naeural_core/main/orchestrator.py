@@ -2871,11 +2871,146 @@ class Orchestrator(DecentrAIObject,
     self.P(f"WORK_OFFLINE enabled; reconnect attempts: {attempts_str}", color='r')
     return
 
-  def _save_exception_main_loop_state(self, txt, **save_kwargs):
+  def _exception_state_metadata(self, value, depth=0):
+    """Describe runtime data without persisting payload or inference content.
+
+    Parameters
+    ----------
+    value : object
+      Runtime input, output or payload container.
+    depth : int, optional
+      Current bounded traversal depth.
+
+    Returns
+    -------
+    dict
+      Type, cardinality and array-shape metadata without scalar values or
+      dictionary keys.
+    """
+    summary = {'type': type(value).__name__[:64]}
+    if isinstance(value, np.ndarray):
+      summary['shape'] = tuple(int(size) for size in value.shape[:8])
+      summary['dtype'] = str(value.dtype)[:32]
+      return summary
+    if type(value) in (str, bytes, bytearray):
+      summary['length'] = len(value)
+      return summary
+    if depth >= 3:
+      return summary
+    if type(value) is dict:
+      count = len(value)
+      items = []
+      for index, item in enumerate(value.items()):
+        if index >= 16:
+          break
+        items.append(item)
+      summary['count'] = count
+      summary['truncated'] = count > 16
+      summary['items'] = [
+        {
+          'key_type': type(key).__name__[:64],
+          'value': self._exception_state_metadata(item, depth + 1),
+        }
+        for key, item in items[:16]
+      ]
+    elif type(value) in (list, tuple, deque):
+      count = len(value)
+      items = []
+      for index, item in enumerate(value):
+        if index >= 16:
+          break
+        items.append(item)
+      summary['count'] = count
+      summary['truncated'] = count > 16
+      summary['items'] = [
+        self._exception_state_metadata(item, depth + 1)
+        for item in items[:16]
+      ]
+    elif type(value) in (set, frozenset):
+      summary['count'] = len(value)
+    return summary
+
+  def _main_loop_exception_summary(self, exc):
+    """Build content-free exception evidence for logs and crash artifacts.
+
+    Parameters
+    ----------
+    exc : BaseException
+      Main-loop failure. Its message and traceback source lines are omitted.
+
+    Returns
+    -------
+    dict
+      Bounded exception class, loop stage and frame locations.
+    """
+    safe = lambda value, limit: re.sub(r'[^A-Za-z0-9_.-]', '_', str(value))[:limit]
+    frames = traceback.extract_tb(exc.__traceback__, limit=16)
+    return {
+      'type': safe(type(exc).__name__, 96),
+      'stage': safe(getattr(self, '_Orchestrator__loop_stage', 'unknown'), 128),
+      'frames': [
+        {
+          'file': safe(os.path.basename(frame.filename), 128),
+          'line': int(frame.lineno),
+          'function': safe(frame.name, 128),
+        }
+        for frame in frames
+      ],
+    }
+
+  def _private_serving_redaction_active(self):
+    """Fail closed when actual serving-profile privacy cannot be established.
+
+    Returns
+    -------
+    bool
+      Whether object graph diagnostics must remain disabled.
+    """
+    manager = getattr(self, '_serving_manager', None)
+    if manager is None:
+      return False
+    try:
+      return manager.private_content_redaction_active()
+    except Exception:
+      return True
+
+  def _save_exception_main_loop_state(self, txt, exception_summary=None, **save_kwargs):
+    """Persist bounded failure evidence without runtime content values.
+
+    Pipeline configuration is already canonical and redacted. Per-lap capture,
+    serving, business and outbound payload objects are replaced by structural
+    metadata before serialization.
+    """
+    private_runtime_fields = (
+      'captures_data_metadata', 'dct_servers_inputs', 'dct_servers_outputs',
+      'dct_business_inputs', 'payloads',
+    )
+    # ``txt`` remains in the call contract for compatibility, but may contain
+    # request data through an exception message and is never persisted.
+    save_kwargs = dict(save_kwargs)
+    for field in private_runtime_fields:
+      if field in save_kwargs:
+        save_kwargs[field] = self._exception_state_metadata(save_kwargs[field])
+    if not isinstance(exception_summary, dict):
+      exception_summary = {'type': 'Exception', 'stage': 'unknown', 'frames': []}
+    safe_exception = {
+      'type': re.sub(r'[^A-Za-z0-9_.-]', '_', str(exception_summary.get('type', 'Exception')))[:96],
+      'stage': re.sub(r'[^A-Za-z0-9_.-]', '_', str(exception_summary.get('stage', 'unknown')))[:128],
+      'frames': [],
+    }
+    for frame in exception_summary.get('frames', [])[:16]:
+      if not isinstance(frame, dict):
+        continue
+      safe_exception['frames'].append({
+        'file': re.sub(r'[^A-Za-z0-9_.-]', '_', str(frame.get('file', 'unknown')))[:128],
+        'line': int(frame.get('line', 0)) if isinstance(frame.get('line', 0), int) else 0,
+        'function': re.sub(r'[^A-Za-z0-9_.-]', '_', str(frame.get('function', 'unknown')))[:128],
+      })
+    save_kwargs['exception'] = safe_exception
     fn = '{}_main_loop_exception'.format(self.log.now_str())
     self.log.save_pickle_to_output(data=save_kwargs, fn=fn + '.pickle', subfolder_path='main_loop_exceptions')
     with open(os.path.join(self.log.get_output_folder(), fn + '.txt'), 'w') as fhandle:
-      fhandle.write(txt)
+      fhandle.write(json.dumps(safe_exception, sort_keys=True))
     return
 
   def asynchronous_communication(self):
@@ -3377,10 +3512,11 @@ class Orchestrator(DecentrAIObject,
           save_top_only=False,
           top=100,
         )
-    except:
+    except BaseException as exc:
       return_code = ct.CODE_EXCEPTION
-      exception_text = traceback.format_exc()
-      self.P('Exception in main loop: {}'.format(exception_text), color='r')
+      exception_summary = self._main_loop_exception_summary(exc)
+      self.P('Exception in main loop: {}'.format(
+        json.dumps(exception_summary, sort_keys=True)), color='r')
       if check_ram_on_shutdown:
         self._save_object_tree(
           fn='obj_mem_mainloop_exception.txt',
@@ -3389,7 +3525,8 @@ class Orchestrator(DecentrAIObject,
         )      
       self._maybe_exception_stop()
       self._save_exception_main_loop_state(
-        exception_text,
+        '',
+        exception_summary=exception_summary,
         captures_data_metadata=captures_data_metadata,
         dct_servers_inputs=dct_servers_inputs,
         dct_servers_outputs=dct_servers_outputs,

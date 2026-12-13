@@ -430,9 +430,13 @@ class ServingManager(Manager):
     assert main_server in self._servers
     # A worker retiring after a planned stop still owns its former routing names.
     if self._has_planned_cleanup(replaced_server):
+      if self._restart_aliases.get(replaced_server) not in self._servers:
+        self._restart_aliases[replaced_server] = main_server  # Keep the first live replacement.
       return
     self._retry_pending_cleanup(replaced_server)
     if replaced_server not in self._servers:
+      if replaced_server in self._restart_settings:
+        self._detach_restart_aliases(replaced_server)  # A covered name cannot itself serve aliases.
       self._servers[replaced_server] = {}
     for prop in SMConst.BASE_PROPS:
       self._servers[replaced_server][prop] = self._servers[main_server][prop]
@@ -880,6 +884,10 @@ class ServingManager(Manager):
       wait=True, terminate=True)
     if error is not None:
       raise error
+    for alias in pending.get('planned_handles', ()):
+      replacement = self._restart_aliases.get(alias)
+      if replacement in self._servers and self.is_covered_by(replacement) is None:
+        self._assign_server(alias, replacement)
 
   def _has_planned_cleanup(self, server_name):
     """Check whether a planned stop still owns a physical or covered handle.
@@ -1014,6 +1022,7 @@ class ServingManager(Manager):
     comm_server, comm_client = None, None
     log = self.log if inprocess else None
     startup_complete, failed_with_exception = False, False
+    previous_aliases = None
     try:
       if not inprocess:
         # A missing or invalid downloadable model configuration requires no IPC allocation.
@@ -1094,6 +1103,8 @@ class ServingManager(Manager):
       covered_servers = list(_default_config.get(ct.COVERED_SERVERS, []))
       if server_class_name != server_name:
         covered_servers.append(server_class_name)
+      # Each generation renews its claims, including those still waiting for cleanup.
+      previous_aliases = self._detach_restart_aliases(server_name)
       self._maybe_complete_servers(server_name, similar_processes, covered_servers)
       self._servers[server_name][SMConst.IDLE_TIMEOUT] = idle_timeout  # Only the physical worker owns the timer.
       self._reset_usage(server_name)
@@ -1118,6 +1129,10 @@ class ServingManager(Manager):
         for name, entry in list(self._servers.items()):
           if _server is not None and entry.get(SMConst.SERVER) is _server:
             del self._servers[name]
+        if previous_aliases is not None:
+          self._detach_restart_aliases(server_name)
+          for alias in previous_aliases:
+            self._restart_aliases.setdefault(alias, server_name)
         shm_diag.clear_requests(server_name)
         if cleanup_error is not None and not failed_with_exception:
           raise cleanup_error
@@ -1622,6 +1637,8 @@ class ServingManager(Manager):
         self._advance_planned_cleanup()
         if self._has_planned_cleanup(server_name) or self._has_planned_cleanup(worker_name):
           return None  # A still-retiring generation has exclusive ownership of these handles.
+        if server_name in self._servers:
+          return server_name  # Cleanup bound the alias to its waiting replacement.
       retry_after = self._server_retry_after.get(worker_name)
       if retry_after is not None and monotonic() < retry_after:
         return None  # A failed optional model must not stall every node loop while unhealthy.
@@ -1682,9 +1699,6 @@ class ServingManager(Manager):
 
       self.__server_failures.pop(worker_name, None)  # Only consecutive startup failures count.
       self._server_retry_after.pop(worker_name, None)
-      for alias, physical in list(self._restart_aliases.items()):
-        if physical == worker_name and alias not in self._servers:
-          del self._restart_aliases[alias]  # The new configuration may drop previously covered names.
       self._create_notification(
         notif=ct.STATUS_TYPE.STATUS_NORMAL,
         notif_code=ct.NOTIFICATION_CODES.SERVING_START_OK,
@@ -1786,6 +1800,20 @@ class ServingManager(Manager):
       inprocess=inprocess
       )
   
+  def _detach_restart_aliases(self, server_name):
+    """Remove unbound aliases without changing restart settings or cooldowns.
+
+    Returns
+    -------
+    list of str
+      Previous claims to restore if the new generation fails to start.
+    """
+    aliases = [alias for alias, physical in self._restart_aliases.items()
+               if physical == server_name and alias not in self._servers]
+    for alias in aliases:
+      del self._restart_aliases[alias]
+    return aliases
+
   def _forget_restart(self, server_name):
     """Discard restart settings and aliases for an intentionally released worker.
 
@@ -1805,9 +1833,8 @@ class ServingManager(Manager):
     self._restart_settings.pop(server_name, None)
     self.__server_failures.pop(server_name, None)
     self._server_retry_after.pop(server_name, None)
-    for alias, physical in list(self._restart_aliases.items()):
-      if physical == server_name and alias not in self._servers:
-        del self._restart_aliases[alias]  # Keep live routing until the worker is detached.
+    if server_name not in self._servers:
+      self._detach_restart_aliases(server_name)  # A warm worker still owns deferred coverage.
 
   def stop_server(self, server_name):
     """Stop a physical worker without allowing a failed STOP to bypass cleanup.
@@ -1991,8 +2018,12 @@ class ServingManager(Manager):
       worker = self._get_server(server_name)
       if worker is None or worker.exitcode is None:
         raise  # Keep the existing behavior for conversion and transport errors with a live worker.
-      # Preserve startup settings and aliases for the next request.
-      self._cleanup_server(server_name)
+      try:
+        self._cleanup_server(server_name)
+      except Exception:
+        # A detached worker's unfinished resources remain recorded for cleanup retry.
+        if self._get_server(server_name) is not None:
+          raise
       return False
     return True
   
@@ -2290,9 +2321,10 @@ class ServingManager(Manager):
     >>> unused = manager.get_unused_server_names()
     """
     active_handles = self._live_server_handles.union(self.get_server_name(handle) for handle in last_servers_run)
-    # Use registry coverage so an owner or request on any alias protects the physical worker.
+    # Live demand protects a replacement while its alias still awaits cleanup.
     active_workers = {self._servers[handle].get(SMConst.COVERED_BY, handle)
-                      for handle in active_handles if handle in self._servers}
+                      if handle in self._servers else self._restart_aliases.get(handle, handle)
+                      for handle in active_handles}
     return [name for name, entry in self._servers.items()
             if entry.get(SMConst.COVERED_BY) is None and name not in active_workers]
 
@@ -2317,13 +2349,16 @@ class ServingManager(Manager):
     handles = {name for name, row in self._servers.items() if row[SMConst.SERVER] is worker}
     if worker.inprocess:
       # An in-process model has no child to reap and must shut down in the current thread.
+      config = getattr(worker, 'config_model', None)
+      redact = not isinstance(config, dict) or config.get('REDACT_CONTENT_LOGS')
       try:
         self.stop_server(server_name)
       except Exception as exc:
         pending = self._pending_cleanup.get(server_name)
         if pending is not None:
           pending['planned_handles'] = handles  # Hold the retired local worker's routes until cleanup succeeds.
-        msg = f"Planned stop of serving process '{server_name}' failed: {exc}"
+        detail = type(exc).__name__ if redact else str(exc)
+        msg = f"Planned stop of serving process '{server_name}' failed: {detail}"
         self.P(msg, color='r')
         self._create_notification(notif=ct.NOTIFICATION_TYPE.STATUS_EXCEPTION, msg=msg)
       return

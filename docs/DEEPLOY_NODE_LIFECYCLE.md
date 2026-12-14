@@ -261,7 +261,7 @@ commands still address the active tracked attempt.
 An active journal row with a blank job ID needs historical evidence before
 replacement. The start can carry `DEEPLOY_OPERATION.predecessor` with `pointer`
 and `operation`, the unchanged signed publication pointer and completed
-successful operation, and `node_addr`, the exact historical plan slot. Both
+successful operation. Both
 signatures must match the coordinator already stored in the old journal row.
 An early publication pointer can omit `plan_cid`. The exact signed successful
 operation always pins that CID, and a pointer that includes it must agree.
@@ -271,20 +271,30 @@ journal and the new requested config. The original Core writer stored the
 receiving node key and preserves it when loading the journal after rekeying.
 The old key must identify the signed historical slot.
 
-For a different current key, optional `relink` metadata supplies `tx_hash` and
-`publication_block` as locators. The worker independently verifies the historical
-license at the block containing the signed publication time, the canonical
-finalized ND transaction's exact ordered same-license unlink and link, and the
-currently registered worker and paid slot. Missing archive history, split
-transactions, conflicting local state and incomplete proof leave admission
-blocked.
+For a changed-key reviewed deployment, `predecessor.reviewed_target_v1` carries
+the exact current `node_addr`, approved `license_id` and `license_owner`.
+The worker selects the historical slot using the sole active blank journal
+row's preserved key. If the current key belongs to a different historical
+slot, admission fails. The worker verifies its current license and the paid
+job's escrow owner. The new placement can reach readiness before publication.
+The framework drops the proof when saving the runtime configuration.
 
-A worker handling a relink checks the live coordinator registry and the chain
-on one background reader. Duplicate starts share its work. A competing
+The original proof uses `predecessor.node_addr` for the exact historical slot.
+Optional `relink` supplies `tx_hash` and `publication_block` for a changed key.
+That form uses the archive to verify the historical license at publication,
+the canonical finalized ND transaction's exact ordered same-license unlink
+and link, and the current worker and paid slot. Older workers can use these
+compatibility fields. Reviewed evidence uses the current license and the
+local row independently of these optional locators.
+
+Both changed-key paths check the live coordinator registry and chain on one
+background reader. Duplicate starts share its work. A competing
 request can reserve the next turn for up to 15 seconds by resending. A
 temporary failure is eligible for another lookup after five seconds. The
 verifier keeps public chain identifiers and a digest of the authenticated
-command. The coordinator's ordinary resend can use a successful result once,
+command. Transport session and timestamp changes leave the digest stable.
+The reviewed digest also stays stable if an archive locator arrives later.
+The coordinator's ordinary resend can use a successful result once,
 within 15 seconds of completion and 30 seconds of the first mutable chain
 read. If the chain takes longer to establish current eligibility, the next
 resend needs a new check. The serialized command handler rechecks the exact

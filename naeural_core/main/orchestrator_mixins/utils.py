@@ -11,6 +11,15 @@ class _OrchestratorUtils(object):
   
   
   def _save_object_tree(self, fn='obj_mem_tree.txt', save_top_only=True, top=100):   
+    privacy_guard = getattr(self, '_private_serving_redaction_active', None)
+    if callable(privacy_guard):
+      try:
+        content_private = privacy_guard()
+      except Exception:
+        content_private = True
+      if content_private:
+        self.P("Object tree omitted while private serving content redaction is active.", color='y')
+        return
     self.P("  Logging startup object tree in '{}' ...".format(fn), color='r')
     t3 = time()
     try:
@@ -49,4 +58,4 @@ class _OrchestratorUtils(object):
     else:
       self.P("  ERROR: Logging failed", color='r')
     #endif 
-    return  
+    return

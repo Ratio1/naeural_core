@@ -168,17 +168,21 @@ _ENV = dict(os=os, re=re, uuid=uuid, uuid4=uuid.uuid4, monotonic=time.monotonic,
 _Manager = _source_class("serving/serving_manager.py", "ServingManager", {
   "__init__", "startup", "get_server_name", "get_comm_method", "_create_server",
   "_create_serving_shm", "_release_server_resources", "_record_shm_failure",
-  "_retry_pending_cleanup", "_has_planned_cleanup", "_server_collector_timedelta", "_resolve_idle_timeout",
+  "_retry_pending_cleanup", "_planned_cleanup_for", "_live_deferred_candidates",
+  "_server_collector_timedelta", "_resolve_idle_timeout", "_detach_restart_aliases", "_discard_deferred_claims",
   "_forget_restart", "maybe_start_server", "_stop_unused_server", "_advance_planned_cleanup",
   "_shm_summary_lines", "_shm_inventory_lines", "_cleanup_server", "stop_server",
   "stop_all_servers",
-  "_get_server", "is_covered_by", "get_active_servers", "get_diagnostic_server_name",
+  "_get_server", "is_covered_by", "get_active_servers", "get_server_capability",
+  "private_content_redaction_active", "get_diagnostic_server_name",
   "_send_message", "_assign_server", "_check_equal_servers", "_maybe_complete_servers",
-  "set_live_servers", "get_unused_server_names",
+  "_send_prediction", "predict_parallel", "is_avail", "is_parallel", "_increment_usage",
+  "total_timeouts", "maybe_run_monitor", "_server_wait_time", "collect_and_stop_idle_servers",
+  "_server_collector_delay", "set_live_servers", "_workers_for_handles", "get_unused_server_names",
 }, _ENV, base=_RuntimeBase)
 _WORKER_ENV = dict(_ENV)
 _Worker = _source_class("serving/base/base_serving_process.py", "ModelServingProcess", {
-  "create_numpy_shared_memory", "run", "_get_message",
+  "create_numpy_shared_memory", "run", "_get_message", "_serving_exception_text",
 }, _WORKER_ENV)
 
 
@@ -199,6 +203,8 @@ class _Comm:
 
 class _Process:
   """Expose a model-process boundary with independently failing operations."""
+
+  PRIVATE_SERVING_FAILURE_REDACTION = 1
 
   def __init__(self, **kwargs):
     self.kwargs = kwargs
@@ -245,7 +251,7 @@ def _manager(config=None):
   manager._get_module_name_and_class = lambda **kwargs: ("test", "Process", _Process, {})
   manager._wait_for_result = lambda **kwargs: ("READY", "synthetic")
   manager.get_server_config = lambda name: {}
-  manager._maybe_complete_servers = lambda *args: None
+  manager._maybe_complete_servers = lambda *args, **kwargs: None
   manager._reset_usage = lambda *args: None
   manager.show_servers = lambda *args: None
   manager._show_serving_error = lambda *args: None
@@ -299,6 +305,32 @@ def _blocked_cleanup_child(ready, release):
 
 class ServingShmLifecycleTests(unittest.TestCase):
   """Pin creation ownership, minimum capacity and cleanup under failed startup."""
+
+  def test_capability_query_attests_actual_worker_and_is_allowlisted(self):
+    """Fail closed for absent workers, partial builds and arbitrary attributes."""
+    manager = _manager()
+    manager.maybe_start_server('PRIVATE_MODEL')
+    self.assertEqual(manager.get_server_capability(
+      'PRIVATE_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'), 1)
+    self.assertIsNone(manager.get_server_capability('PRIVATE_MODEL', 'pid'))
+    self.assertIsNone(manager.get_server_capability(
+      'MISSING_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'))
+    manager._get_server('PRIVATE_MODEL').PRIVATE_SERVING_FAILURE_REDACTION = 0
+    self.assertIsNone(manager.get_server_capability(
+      'PRIVATE_MODEL', 'PRIVATE_SERVING_FAILURE_REDACTION'))
+    manager.stop_all_servers()
+
+  def test_private_profile_disables_content_inspecting_diagnostics(self):
+    """Detect the actual redacted worker and fail closed without its config."""
+    manager = _manager()
+    manager.maybe_start_server('PRIVATE_MODEL')
+    worker = manager._get_server('PRIVATE_MODEL')
+    self.assertFalse(manager.private_content_redaction_active())
+    worker.config_model['REDACT_CONTENT_LOGS'] = True
+    self.assertTrue(manager.private_content_redaction_active())
+    worker.config_model = None
+    self.assertTrue(manager.private_content_redaction_active())
+    manager.stop_all_servers()
 
   def test_idle_timeout_precedence_at_worker_startup(self):
     """Verify fixed timeout policy in both the registry and child startup.
@@ -382,7 +414,7 @@ class ServingShmLifecycleTests(unittest.TestCase):
     """
     manager = _manager({_SM.SERVING_MAX_TRIES: 1, "COMM_METHOD": "pipe"})
     # Only the first instance advertises the alias. Other instances keep their own startup arguments.
-    manager._maybe_complete_servers = lambda name, *args: (
+    manager._maybe_complete_servers = lambda name, *args, **kwargs: (
       manager._assign_server("DETECTOR", name) if name == "DETECTOR_FIRST" else None)
     original_config = {"MODEL_NAME": "first-weights", "OPTION": {"window": 2},
                        _CT.SERVING.SERVER_COLLECTOR_TIMEDELTA: 360000}
@@ -415,6 +447,552 @@ class ServingShmLifecycleTests(unittest.TestCase):
     self.assertEqual(manager.maybe_start_server(("DETECTOR", "first")), "DETECTOR_FIRST")
     self.assertNotIn("MODEL_NAME", manager._get_server("DETECTOR_FIRST").kwargs["upstream_config"])
     manager.stop_all_servers()
+
+  def test_new_coverer_waits_for_retiring_worker_and_endpoint(self):
+    """Keep live alias demand on the replacement without overlapping cleanup."""
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    endpoint = manager._servers["MODEL_OLD"][_SM.COMM]
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "new"))
+    replacement = manager._get_server("MODEL_NEW")
+    manager.set_live_servers(["MODEL"])
+    self.assertIsNone(manager.maybe_start_server("MODEL"))
+    self.assertEqual(manager.get_unused_server_names(), [])
+    old.exitcode = 0
+    with mock.patch.object(endpoint, "close_error", OSError("close failed")):
+      self.assertIsNone(manager.maybe_start_server("MODEL"))
+      self.assertIsNone(manager._get_server("MODEL"))
+    with mock.patch.object(manager, "_create_server", wraps=manager._create_server) as create:
+      self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+      create.assert_not_called()
+    self.assertIs(manager._get_server("MODEL"), replacement)
+    self.assertFalse(manager._pending_cleanup)
+    manager.stop_all_servers()
+
+  def test_deferred_alias_respects_replacement_coverage_after_restart(self):
+    """A later generation can withdraw coverage before the old worker exits."""
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager.maybe_start_server("MODEL")
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL")
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    config = {"COVERED_SERVERS": ["MODEL", "SECOND"]}
+    manager._get_module_name_and_class = lambda **kwargs: ("test", "Process", _Process, config)
+    with mock.patch.object(manager, "show_servers", side_effect=RuntimeError("startup failure")):
+      self.assertIsNone(manager.maybe_start_server("FAILED"))
+    self.assertIsNone(manager._get_server("MODEL"))  # Failed registration must not publish the waiting alias.
+    manager.maybe_start_server("COVERER")
+    manager._get_server("COVERER").exitcode = 1
+    config["COVERED_SERVERS"] = ["SECOND"]
+    with mock.patch.object(manager, "show_servers", side_effect=RuntimeError("startup failure")):
+      self.assertIsNone(manager.maybe_start_server("COVERER"))
+    with mock.patch.object(manager, "_create_server", wraps=manager._create_server) as create:
+      self.assertIsNone(manager.maybe_start_server("MODEL"))  # A failed claimant cannot bypass the retirement fence.
+      create.assert_not_called()
+    manager.maybe_start_server("COVERER")
+    old.exitcode = 0
+    manager._advance_planned_cleanup()
+    self.assertIsNone(manager._get_server("MODEL"))
+    self.assertNotIn("MODEL", manager._restart_aliases)
+    self.assertIs(manager._get_server("SECOND"), manager._get_server("COVERER"))
+    manager.stop_all_servers()
+
+  def test_warm_replacement_keeps_first_claim_during_retirement(self):
+    """Keep the original coverer even after its last consumer leaves."""
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "new"))
+    manager.set_live_servers(["MODEL_NEW"])
+    manager.maybe_start_server(("MODEL", "newer"))
+    self.assertIsNone(manager._get_server("MODEL"))  # Both candidates must wait until the owner releases the route.
+    manager.stop_server("MODEL_NEWER")
+    manager.set_live_servers([])
+    self.assertNotIn("MODEL_NEW", manager._restart_settings)
+    old.exitcode = 0
+    manager._advance_planned_cleanup()
+    self.assertIs(manager._get_server("MODEL"), manager._get_server("MODEL_NEW"))
+    manager.stop_all_servers()
+
+  def test_deferred_claim_cannot_point_to_another_alias(self):
+    """Drop a failed replacement's claim when another worker covers only its name."""
+    manager = _manager({"COMM_METHOD": "pipe", _SM.SERVING_MAX_TRIES: 0})
+    manager.maybe_start_server("MODEL")
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL")
+    manager._maybe_complete_servers = lambda name, *args, **kwargs: (
+      manager._assign_server("MODEL", name) if name == "MODEL_NEW" else None)
+    manager.maybe_start_server("MODEL_NEW")
+    self.assertIsNone(manager._get_server("MODEL"))  # A physical claim is not yet a routable alias.
+    manager._get_server("MODEL_NEW").exitcode = 1
+    with mock.patch.object(manager, "_create_server", return_value=None):
+      self.assertIsNone(manager.maybe_start_server("MODEL_NEW"))
+    retry_at = manager._server_retry_after["MODEL_NEW"]
+    manager.maybe_start_server("SUPER")
+    manager._assign_server("MODEL_NEW", "SUPER")
+    self.assertEqual(manager._server_retry_after.get("MODEL_NEW"), retry_at)
+    old.exitcode = 0
+    manager._advance_planned_cleanup()
+    self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+    self.assertIsNot(manager._get_server("MODEL"), manager._get_server("SUPER"))
+    manager.stop_all_servers()
+
+  def test_deferred_alias_skips_exited_and_stopped_claimants(self):
+    """Keep the new owner fenced while allowing a healthy sibling to run.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_skips_exited_and_stopped_claimants').debug()
+    """
+    for departure in ("early exit", "late exit", "explicit stop"):
+      with self.subTest(departure=departure):
+        manager = _manager({"COMM_METHOD": "pipe"})
+        self.addCleanup(manager.stop_all_servers)  # Clean up even when this subtest exposes a regression.
+        manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+        manager.maybe_start_server(("MODEL", "old"))
+        retired = manager._get_server("MODEL")  # The physical worker and its endpoint both own the fence.
+        endpoint = manager._servers["MODEL_OLD"][_SM.COMM]
+        manager._stop_unused_server("MODEL_OLD")
+        manager.maybe_start_server(("MODEL", "first"))
+        first = manager._get_server("MODEL_FIRST")
+        if departure == "early exit":
+          first.exitcode = -9  # Keep the dead worker registered when the next worker claims the alias.
+        manager.maybe_start_server(("MODEL", "second"))
+        second = manager._get_server("MODEL_SECOND")
+        if departure == "late exit":
+          first.exitcode = -9  # Lose the first claimant after both workers advertise coverage.
+        elif departure == "explicit stop":
+          manager.stop_server("MODEL_FIRST")  # Drop a claim through normal operator shutdown.
+        manager.maybe_start_server("HEALTHY")
+        healthy = manager._get_server("HEALTHY")
+        retired.exitcode = 0
+        with mock.patch.object(endpoint, "close_error", OSError("close failed")):
+          self.assertIsNone(manager.maybe_start_server("MODEL"))  # Process exit alone cannot release the alias.
+          self.assertEqual(manager.maybe_start_server("HEALTHY"), "HEALTHY")
+        with mock.patch.object(manager, "_create_server", wraps=manager._create_server) as create:
+          self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+          create.assert_not_called()  # Never restart the departed claimant or create a standalone worker.
+        self.assertIs(manager._get_server("MODEL"), second)
+        self.assertIs(manager._get_server("HEALTHY"), healthy)
+        self.assertNotIn("MODEL_OLD", manager._pending_cleanup)
+
+  def test_deferred_alias_keeps_priority_only_for_renewed_coverage(self):
+    """Keep the first claimant's place for aliases its next generation serves.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_keeps_priority_only_for_renewed_coverage').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    self.addCleanup(manager.stop_all_servers)  # Reap all fixture workers if either alias picks the wrong PID.
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    coverages = {name: ["SHARED", "COMMON"] for name in ("OLD", "FIRST", "SECOND")}
+    manager._get_module_name_and_class = lambda **kwargs: (
+      "test", "Process", _Process, {"COVERED_SERVERS": coverages[kwargs["name"]]})
+    manager.maybe_start_server("OLD")
+    old = manager._get_server("OLD")
+    manager._stop_unused_server("OLD")
+    manager.maybe_start_server("FIRST")
+    first = manager._get_server("FIRST")
+    manager.maybe_start_server("SECOND")
+    second = manager._get_server("SECOND")
+    first.exitcode = -9
+    coverages["FIRST"] = ["COMMON"]  # Model refresh keeps one alias and withdraws the other.
+    self.assertEqual(manager.maybe_start_server("FIRST"), "FIRST")
+    renewed = manager._get_server("FIRST")
+    self.assertIsNot(renewed, first)
+    old.exitcode = 0
+    manager._advance_planned_cleanup()
+    self.assertIs(manager._get_server("COMMON"), renewed)
+    self.assertIs(manager._get_server("SHARED"), second)
+
+  def test_deferred_alias_without_live_claimant_starts_standalone(self):
+    """Use ordinary demand startup when every deferred claimant has exited.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_without_live_claimant_starts_standalone').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    self.addCleanup(manager.stop_all_servers)  # Release the standalone worker as well as the retired ones.
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "first"))
+    manager._get_server("MODEL_FIRST").exitcode = -9  # Only the registration survives the claimant's exit.
+    self.assertIsNone(manager.maybe_start_server("MODEL", upstream_config={"OPTION": 42}))  # Stage configured fallback.
+    old.exitcode = 0
+    self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+    self.assertIsNone(manager.is_covered_by("MODEL"))  # The requested name owns the new worker.
+    self.assertEqual(manager._get_server("MODEL").kwargs["upstream_config"]["OPTION"], 42)
+
+  def test_deferred_alias_releases_unused_startup_configuration(self):
+    """Discard the standalone recipe once a live worker accepts coverage.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_releases_unused_startup_configuration').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    self.addCleanup(manager.stop_all_servers)  # Clean up the workers even if recipe ownership regresses.
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "new"), upstream_config={"OPTION": "worker"})
+    manager.set_live_servers(["MODEL"])
+    self.assertIsNone(manager.maybe_start_server("MODEL", upstream_config={"OPTION": "alias"}))  # Configure the demand while fenced.
+    old.exitcode = 0
+    self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+    self.assertEqual(manager._restart_settings["MODEL_NEW"]["upstream_config"]["OPTION"], "worker")
+    manager.set_live_servers([])  # The configured alias's owner has left.
+    manager.stop_server("MODEL_NEW")
+    self.assertEqual(manager.maybe_start_server("MODEL"), "MODEL")
+    self.assertNotIn("OPTION", manager._get_server("MODEL").kwargs["upstream_config"])  # Later standalone demand starts with defaults.
+
+  def test_deferred_alias_keeps_live_backup_until_handover(self):
+    """Live alias ownership protects eligible backups only during the fence.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_keeps_live_backup_until_handover').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    self.addCleanup(manager.stop_all_servers)  # Test eligibility without delaying an actual idle timeout.
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "first"))
+    manager.maybe_start_server(("MODEL", "second"))
+    manager.set_live_servers(["MODEL_FIRST", "MODEL_SECOND"])
+    manager.set_live_servers(["MODEL"])
+    self.assertTrue({"MODEL_FIRST", "MODEL_SECOND"} <= manager._restart_settings.keys())  # Demand moved to the alias with both recipes intact.
+    self.assertEqual(manager.get_unused_server_names(), [])  # Retain both while the alias cannot route.
+    old.exitcode = 0
+    manager._advance_planned_cleanup()
+    self.assertEqual(manager.is_covered_by("MODEL"), "MODEL_FIRST")
+    self.assertEqual(manager.get_unused_server_names(), ["MODEL_SECOND"])  # Resume idle collection for the backup.
+
+  def test_deferred_alias_shutdown_retries_cleanup_without_publishing(self):
+    """Finish old IPC cleanup after both claimants have been stopped.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_deferred_alias_shutdown_retries_cleanup_without_publishing').debug()
+    """
+    manager = _manager({"COMM_METHOD": "pipe"})
+    self.addCleanup(manager.stop_all_servers)  # Ensure the endpoint is retried if any assertion fails.
+    manager._maybe_complete_servers = types.MethodType(_Manager._maybe_complete_servers, manager)
+    manager.maybe_start_server(("MODEL", "old"))
+    old = manager._get_server("MODEL")
+    endpoint = manager._servers["MODEL_OLD"][_SM.COMM]
+    manager._stop_unused_server("MODEL_OLD")
+    manager.maybe_start_server(("MODEL", "first"))
+    manager.maybe_start_server(("MODEL", "second"))
+    old.exitcode = 0
+    with mock.patch.object(endpoint, "close_error", OSError("close failed")):
+      with self.assertRaisesRegex(OSError, "close failed"):
+        manager.stop_all_servers()  # A cleanup error must still allow both claimants to stop.
+      self.assertEqual(manager.get_active_servers(), [])
+      self.assertIsNotNone(manager._planned_cleanup_for("MODEL"))
+    manager.stop_all_servers()  # Retry the endpoint after it becomes closable.
+    self.assertEqual(manager.get_active_servers(), [])
+    self.assertFalse(manager._pending_cleanup)
+
+  def test_repeated_start_failure_keeps_node_available(self):
+    """Leave one failed model unavailable without raising into the node loop.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests('test_repeated_start_failure_keeps_node_available').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1})
+    manager._create_notification = mock.Mock()
+    clock = mock.Mock(return_value=100)
+    with mock.patch.object(manager, "_create_server", return_value=None) as create_server, \
+         mock.patch.dict(_ENV, {"monotonic": clock}):
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      # The node loop does not repeatedly attempt an unhealthy optional model.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(create_server.call_count, 2)
+      clock.return_value += _SM.START_RETRY_SECONDS
+      # The model remains retryable after a bounded, code-owned cooldown.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(create_server.call_count, 3)
+    notifications = manager._create_notification.call_args_list
+    self.assertEqual(len(notifications), 2)
+    self.assertEqual(
+      notifications[-1].kwargs["notif_code"],
+      _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL,
+    )
+    self.assertIn("keeping it unavailable", notifications[-1].kwargs["msg"])
+
+    # A later successful generation clears both the retry fence and failure budget.
+    clock.return_value += _SM.START_RETRY_SECONDS
+    self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    manager.stop_all_servers()
+
+  def test_repeated_start_exception_keeps_node_available_and_recovers(self):
+    """Contain ordinary startup exceptions and recover after the retry fence.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_repeated_start_exception_keeps_node_available_and_recovers').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 1})
+    manager._create_notification = mock.Mock()
+    clock = mock.Mock(return_value=100)
+    secret = "private-startup-exception-content"
+    with mock.patch.dict(_ENV, {"monotonic": clock}):
+      with mock.patch.object(
+          manager, "_create_server", side_effect=RuntimeError(secret)) as create_server:
+        # Neither ordinary exception reaches the shared node loop.
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        # Further loop passes stay behind the bounded retry fence.
+        self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+        self.assertEqual(create_server.call_count, 2)
+
+      fatal = [
+        call for call in manager._create_notification.call_args_list
+        if call.kwargs.get("notif_code") == _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL
+      ]
+      self.assertEqual(len(fatal), 1)
+      self.assertNotIn(secret, repr(manager.log.lines))
+      self.assertNotIn(secret, repr(manager._create_notification.call_args_list))
+      self.assertIn("OPTIONAL_MODEL", manager._server_retry_after)
+
+      # Exactly at the code-owned boundary, a repaired real worker can start.
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    manager.stop_all_servers()
+
+  def test_start_boundary_preserves_process_control_exceptions(self):
+    """Do not turn interpreter-control exceptions into model failures.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_start_boundary_preserves_process_control_exceptions').debug()
+    """
+    for exception in (KeyboardInterrupt(), SystemExit(2)):
+      with self.subTest(exception=type(exception).__name__):
+        manager = _manager()
+        with mock.patch.object(manager, "_create_server", side_effect=exception):
+          with self.assertRaises(type(exception)):
+            manager.maybe_start_server("OPTIONAL_MODEL")
+        self.assertEqual(
+          manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+
+  def test_unexpected_exit_cleanup_failure_is_fenced_and_recovers(self):
+    """Retain failed cleanup without restarting the node or overlapping workers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> ServingShmLifecycleTests(
+    ...   'test_unexpected_exit_cleanup_failure_is_fenced_and_recovers').debug()
+    """
+    manager = _manager({_SM.SERVING_MAX_TRIES: 0, "COMM_METHOD": "pipe"})
+    manager._create_notification = mock.Mock()
+    self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+    self.assertEqual(manager.maybe_start_server("UNRELATED_MODEL"), "UNRELATED_MODEL")
+    failed_worker = manager._get_server("OPTIONAL_MODEL")
+    unrelated_worker = manager._get_server("UNRELATED_MODEL")
+    failed_comm = manager._servers["OPTIONAL_MODEL"][_SM.COMM]
+    secret = "private-cleanup-exception-content"
+    failed_comm.close_error = OSError(secret)
+    failed_worker.exitcode = 9
+    clock = mock.Mock(return_value=100)
+    original_create = manager._create_server
+    with mock.patch.dict(_ENV, {"monotonic": clock}), \
+         mock.patch.object(manager, "_create_server", wraps=original_create) as create_server:
+      # Cleanup failure is retained, and no replacement overlaps its ownership.
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertNotIn("OPTIONAL_MODEL", manager._servers)
+      self.assertIn("OPTIONAL_MODEL", manager._pending_cleanup)
+      self.assertIn(failed_comm, manager._pending_cleanup["OPTIONAL_MODEL"]["comms"])
+      self.assertIs(manager._get_server("UNRELATED_MODEL"), unrelated_worker)
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertEqual(failed_comm.calls.count("close"), 1)
+      self.assertEqual(create_server.call_count, 0)
+
+      fatal = [
+        call for call in manager._create_notification.call_args_list
+        if call.kwargs.get("notif_code") == _CT.NOTIFICATION_CODES.SERVING_START_FATAL_FAIL
+      ]
+      self.assertEqual(len(fatal), 1)
+      self.assertNotIn(secret, repr(manager.log.lines))
+      self.assertNotIn(secret, repr(manager._create_notification.call_args_list))
+
+      # Persistent retained cleanup still cannot overlap a new generation.
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertIsNone(manager.maybe_start_server("OPTIONAL_MODEL"))
+      self.assertIn("OPTIONAL_MODEL", manager._pending_cleanup)
+      self.assertEqual(failed_comm.calls.count("close"), 2)
+      self.assertEqual(create_server.call_count, 0)
+
+      # Once cleanup can finish, the next boundary permits a fresh worker.
+      failed_comm.close_error = None
+      clock.return_value += _SM.START_RETRY_SECONDS
+      self.assertEqual(manager.maybe_start_server("OPTIONAL_MODEL"), "OPTIONAL_MODEL")
+      self.assertEqual(create_server.call_count, 1)
+
+    self.assertIsNot(manager._get_server("OPTIONAL_MODEL"), failed_worker)
+    self.assertNotIn("OPTIONAL_MODEL", manager._pending_cleanup)
+    self.assertNotIn("OPTIONAL_MODEL", manager._server_retry_after)
+    self.assertEqual(manager._ServingManager__server_failures.get("OPTIONAL_MODEL", 0), 0)
+    self.assertIs(manager._get_server("UNRELATED_MODEL"), unrelated_worker)
+    manager.stop_all_servers()
+
+  def test_parallel_send_failure_retains_cleanup_and_collects_other_results(self):
+    """Retire a dead sender once and keep the healthy worker's response."""
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager.maybe_start_server("FAILED")
+    manager.maybe_start_server("OTHER")
+    manager._get_server("OTHER").CONFIG = {_SM.MAX_WAIT_TIME_KEY: 5}
+    worker = manager._get_server("FAILED")
+    endpoint = manager._servers["FAILED"][_SM.COMM]
+
+    def fail_send(payload):
+      """Fail the transport after the pre-send worker liveness check."""
+      worker.exitcode = 1
+      raise BrokenPipeError()
+
+    endpoint.send = mock.Mock(side_effect=fail_send)
+    with mock.patch.object(endpoint, "close_error", OSError("close failed")), \
+         mock.patch.object(manager, "_wait_for_result", return_value=(_SM.RESULT, "ok")) as wait:
+      result = manager.predict_parallel({"FAILED": [1], "OTHER": [2]})
+    self.assertEqual(result, {"FAILED": None, "OTHER": "ok"})
+    wait.assert_called_once_with(server_name="OTHER", max_wait_time=5)
+    endpoint.send.assert_called_once()
+    self.assertEqual(manager._pending_cleanup["FAILED"]["comms"], (endpoint,))
+    self.assertEqual(manager.maybe_start_server("FAILED"), "FAILED")
+    self.assertNotIn("FAILED", manager._pending_cleanup)
+    self.assertEqual(endpoint.calls.count("close"), 2)
+    manager.stop_all_servers()
+
+  def test_live_send_error_propagates_without_cleanup(self):
+    """Preserve transport and conversion failures while the worker is live."""
+    manager = _manager({"COMM_METHOD": "pipe"})
+    manager.maybe_start_server("MODEL")
+    worker = manager._get_server("MODEL")
+    with mock.patch.object(manager, "_send_message", side_effect=ValueError("conversion")) as send:
+      with self.assertRaisesRegex(ValueError, "conversion"):
+        manager._send_prediction("MODEL", [1])
+      send.assert_called_once()
+    self.assertIs(manager._get_server("MODEL"), worker)
+    manager.stop_all_servers()
+
+  def test_private_inprocess_stop_redacts_exception_after_detach(self):
+    """Report cleanup errors without disclosing private shutdown content."""
+    for config in ({"REDACT_CONTENT_LOGS": True}, None, {"REDACT_CONTENT_LOGS": False}):
+      with self.subTest(config=config):
+        manager = _manager()
+        manager.maybe_start_server("LOCAL", inprocess=True)
+        worker = manager._get_server("LOCAL")
+        worker.config_model = config
+        manager._create_notification = mock.Mock()
+        with mock.patch.object(worker, "shutdown", side_effect=RuntimeError("shutdown-marker")):
+          manager._stop_unused_server("LOCAL")
+        manager._create_notification.assert_called_once()
+        for text in (repr(manager.log.lines), repr(manager._create_notification.call_args_list)):
+          self.assertEqual("shutdown-marker" in text, config == {"REDACT_CONTENT_LOGS": False})
+        manager._advance_planned_cleanup()
+        self.assertFalse(manager._pending_cleanup)
 
   def test_planned_stop_retries_only_the_fenced_worker_without_joining(self):
     """Advance a slow child's grace and retry deadlines without delaying callers.
@@ -462,7 +1040,7 @@ class ServingShmLifecycleTests(unittest.TestCase):
       self.assertEqual(unrelated.calls, ["start"])
       worker.exitcode = -9  # Only an exited process can release the reserved names.
       manager._advance_planned_cleanup()
-      self.assertFalse(manager._has_planned_cleanup("DETECTOR_OLD"))
+      self.assertIsNone(manager._planned_cleanup_for("DETECTOR_OLD"))  # Retry completed the physical worker's cleanup.
     manager.stop_all_servers()
 
   def allocate(self, manager):

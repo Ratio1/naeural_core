@@ -192,6 +192,18 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   `X-Forwarded-For` only for connections from `FORWARDED_ALLOW_IPS` (default `127.0.0.1`). Tunnel
   agents must reach the app on 127.0.0.1, or the value is the agent's address. Never trust `*` on
   a reachable port: callers could then choose the address that gets logged.
+- `FastApiWebAppPlugin.PRIVATE_INFERENCE_REDACTED_EXCEPTIONS` signals support for generic exception
+  redaction. The base `_is_private_inference()` hook returns `False`. Inference plugins override
+  the hook with the effective local instance policy. Only a literal `False` allows detailed
+  diagnostics. A failed policy lookup or another return value uses private handling.
+- Exceptions raised by a private endpoint or its postponed solver get a fixed log line and
+  HTTP 500 with `Internal server error.` in the existing response envelope. A request to an
+  unregistered plugin endpoint gets HTTP 404 with `Not found.`. FastAPI continues to handle
+  unknown HTTP routes.
+- To migrate a private inference client, pause submissions and drain queued and in-flight work.
+  Update both Core and Edge, then configure the inference instance with `PRIVATE_INFERENCE` set
+  to `true`. Resume requests only after the Edge health response reports
+  `private_inference_profile` equal to `1` and `serving_ready` equal to `true`.
 - Heavy ops keep `send_mail` and `send_sms` enabled even when `HEAVY_OPS_CONFIG.ACTIVE_COMM_ASYNC`
   is overridden; `DISABLE_DEFAULT_SEND_MAIL` / `DISABLE_DEFAULT_SEND_SMS` opt out.
 
@@ -247,6 +259,22 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
 - `cmdapi_build_pipeline_config()` lets callers stage exact command metadata before dispatch.
 
 ## Serving and training
+
+- Repeated startup failure leaves only that serving worker unavailable. It emits the existing
+  high-severity serving notification once and remains retryable after a 60-second code-owned
+  cooldown; it must not raise into the orchestrator, restart the shared Edge node or stall every
+  node loop. Ordinary startup and unexpected-exit cleanup exceptions use the same policy; retained
+  cleanup ownership fences replacement generations. Successful startup clears the consecutive
+  failure count and cooldown.
+- Serving profiles with `REDACT_CONTENT_LOGS` do not persist prediction error inputs or exception
+  tracebacks, and report only bounded exception-class metadata. Actual workers expose this contract
+  through `get_server_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') == 1`; absent, partial
+  and arbitrary markers fail closed. Ordinary profiles retain their existing error dumps.
+- Main-loop exception artifacts retain bounded runtime type, cardinality, array-shape, stage and
+  code-location metadata. They do not serialize per-lap capture, inference, business or outbound
+  values, dictionary keys, exception messages or traceback source text. Canonical redacted pipeline
+  configuration remains available in the artifact. Object-tree diagnostics are suppressed whenever
+  an actual worker enables content redaction, including memory-alert and exception paths.
 
 - A heartbeat collects one GPU observation and reuses it for payload, device
   selection and performance text; there is no cross-heartbeat cache. Empty or

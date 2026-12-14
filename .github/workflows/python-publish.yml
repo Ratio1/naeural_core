@@ -18,11 +18,7 @@ jobs:
     name: Build and publish Python 🐍 distributions 📦 to PyPI
     runs-on: ubuntu-latest
     permissions:
-      # The PyPI publish action falls back to GitHub OIDC trusted publishing
-      # whenever no explicit password token is provided, so the workflow must
-      # be allowed to mint an ID token for that exchange.
       contents: read
-      id-token: write
 
     steps:
       - uses: actions/checkout@v3
@@ -46,24 +42,7 @@ jobs:
           --wheel
           --outdir dist/
 
-      - name: Set environment variable for PyPI token - export TOKEN_VAR to GITHUB_ENV
-        id: set_pypi_token
-        run: |
-          ACTOR_UPPER=$(echo "${{ github.actor }}" | tr '[:lower:]' '[:upper:]')
-          TOKEN_VAR="PYPI_${ACTOR_UPPER}"
-          echo "TOKEN_VAR=$TOKEN_VAR" >> $GITHUB_ENV
-
-      - name: Set environment variable for PyPI token - export PYPI_TOKEN to GITHUB_ENV
-        run: |
-          echo "Token var: ${{ env.TOKEN_VAR }}"
-          echo "PYPI_TOKEN=${{ secrets[env.TOKEN_VAR] }}" >> $GITHUB_ENV
-
-      - name: Print environment variables (for debugging)
-        run: |
-          echo "Actor: ${{ github.actor }}"
-          echo "PYPI_VAR: ${{ env.TOKEN_VAR }}"
-
       - name: Publish distribution 📦 to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ env.PYPI_TOKEN  }}
+          password: ${{ secrets.PYPI_CRISTIBLEOTIU }}

@@ -150,6 +150,40 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
         self.assertNotIn(secret, known)
         self.assertEqual(redact_command(secret.upper(), {}, known), '[REDACTED]')
 
+  def test_signed_port_defaults_only_for_a_complete_identity(self):
+    """Normalize stock unprovisioned port values and reject explicit invalid ports.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A signed hostname, user and credential authorize the default TLS port together.
+    """
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      assigned = _mqtt_grant('synthetic-password', EE_SECURED=True)
+      params = {'HOST': 'broker', 'USER': 'account', 'PASS': '$EE_MQTT', 'SECURED': True, 'PORT': '8883'}
+      omitted_port = {key: value for key, value in assigned.items() if key != 'EE_MQTT_PORT'}
+      port_variants = [omitted_port, *({**assigned, 'EE_MQTT_PORT': value} for value in (None, '', ' \t ', ' 08883 '))]
+      for settings in port_variants:
+        with self.subTest(port=settings.get('EE_MQTT_PORT')):
+          self.assertEqual(holder.accept(settings)['EE_MQTT_PORT'], 8883)
+          self.assertEqual(holder.mqtt_parameters(params)['PASS'], 'synthetic-password')
+      for value in (False, True, 0, 65536, 8883.0, 'not-a-port', 'null', '8883.0'):
+        with self.subTest(invalid_port=value):
+          self.assertIsNone(holder.accept({**assigned, 'EE_MQTT_PORT': value}))
+          self.assertEqual(holder.mqtt_parameters(params)['PASS'], 'synthetic-password')
+      for field in ('EE_MQTT_HOST', 'EE_MQTT_USER', 'EE_MQTT'):
+        with self.subTest(missing_field=field):
+          self.assertIsNone(holder.accept({**assigned, field: '', 'EE_MQTT_PORT': ''}))
+          self.assertEqual(holder.mqtt_parameters(params)['PASS'], 'synthetic-password')
+
   def test_r1fs_arguments_are_fresh_and_include_no_other_grants(self):
     """Pass only the swarm key and decoded relay credentials to a serving worker."""
     relay = base64.b64encode(b'relay-user:relay-pass').decode()

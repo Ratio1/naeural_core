@@ -42,8 +42,9 @@ def _mqtt_port(value):
   >>> _mqtt_port('8883')
   8883
   """
-  if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 5:
-    value = int(value)  # Match the decimal representation installed into the process environment.
+  if isinstance(value, str):
+    digits = value.strip().lstrip('0')  # Accept numeric environment strings while bounding the conversion.
+    value = int(digits) if len(digits) <= 5 and digits.isascii() and digits.isdecimal() else None
   return value if type(value) is int and 1 <= value <= 65535 else None  # Booleans are not port numbers.
 
 
@@ -73,9 +74,10 @@ def _mqtt_assignment(grants):
       or any(char.isspace() for char in host)):
     return None  # Never complete an assigned identity with locally configured host, user or password.
   raw_port = grants.get(ENVIRONMENT.EE_MQTT_PORT)
-  port = _ASSIGNED_MQTT_DEFAULT_PORT if raw_port is None else _mqtt_port(raw_port)
+  missing_port = raw_port is None or isinstance(raw_port, str) and not raw_port.strip()
+  port = _ASSIGNED_MQTT_DEFAULT_PORT if missing_port else _mqtt_port(raw_port)
   if port is None:
-    return None  # Only an absent or JSON-null port has the stock default.
+    return None  # An explicit invalid port must not select a different endpoint.
   hosts = grants.get(ENVIRONMENT.EE_MQTT_HOSTS)
   if isinstance(hosts, str):
     try:

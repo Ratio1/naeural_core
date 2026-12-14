@@ -25,6 +25,8 @@ HARNESS_METHODS = (
   "get_postponed_dict",
   "_reply_unhandled_request",
   "_reject_expired_request",
+  "_is_private_inference",
+  "_should_redact_inference_exception",
   "_process_incoming_request",
   # The postponed request's record reader and runner.
   "parse_postponed_dict",
@@ -82,6 +84,7 @@ class TestFastApiWebAppQueueWait(unittest.TestCase):
     plugin.cfg_max_queue_wait = 90
     plugin.cfg_max_incoming_requests = 1000
     plugin.cfg_log_requests = False
+    plugin.get_instance_id = lambda: "ordinary-web-app"
     plugin._client_queue = queue.Queue()
     plugin._incoming_requests = []
     plugin._incoming_lock = threading.Lock()

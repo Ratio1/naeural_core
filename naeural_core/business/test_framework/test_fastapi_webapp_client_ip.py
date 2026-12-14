@@ -13,6 +13,8 @@ HARNESS_METHODS = (
   "get_request_client_ip",
   "get_postponed_dict",
   "parse_postponed_dict",
+  "_is_private_inference",
+  "_should_redact_inference_exception",
   "_process_incoming_request",
   "_process_postponed_request",
 )
@@ -52,6 +54,7 @@ class TestFastApiWebAppClientIp(unittest.TestCase):
     self.plugin = _build_harness_cls()()
     self.plugin._current_request_client_ip = None
     self.plugin.cfg_log_requests = False
+    self.plugin.get_instance_id = lambda: "ordinary-web-app"
     self.plugin.responses = []
     self.plugin.logged = []
     self.plugin.P = lambda msg, *args, **kwargs: self.plugin.logged.append(msg)

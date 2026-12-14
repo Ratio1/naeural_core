@@ -192,6 +192,15 @@ Dedicated docs: [CStore](CSTORE.md), [Deeploy node lifecycle](DEEPLOY_NODE_LIFEC
   `X-Forwarded-For` only for connections from `FORWARDED_ALLOW_IPS` (default `127.0.0.1`). Tunnel
   agents must reach the app on 127.0.0.1, or the value is the agent's address. Never trust `*` on
   a reachable port: callers could then choose the address that gets logged.
+- `FastApiWebAppPlugin.PRIVATE_INFERENCE_REDACTED_EXCEPTIONS` signals support for generic exception
+  redaction. Inference plugins override `_is_private_inference()` with the effective local instance
+  policy. Only a literal `False` allows detailed diagnostics. A failed policy lookup or another
+  return value uses private handling.
+- Exceptions raised by a private endpoint or its postponed solver get a fixed log line and
+  HTTP 500 with `Internal server error.` in the existing response envelope. A request to an
+  unregistered plugin endpoint gets HTTP 404 with `Not found.`. FastAPI continues to handle
+  unknown HTTP routes. The default hook recognizes the deployed legacy instance
+  `phishops-email-drafts`, and the old `PHISHOPS_REDACTED_EXCEPTIONS` marker remains for older Edge.
 - Heavy ops keep `send_mail` and `send_sms` enabled even when `HEAVY_OPS_CONFIG.ACTIVE_COMM_ASYNC`
   is overridden; `DISABLE_DEFAULT_SEND_MAIL` / `DISABLE_DEFAULT_SEND_SMS` opt out.
 

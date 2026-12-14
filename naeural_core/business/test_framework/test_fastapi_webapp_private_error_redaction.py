@@ -58,7 +58,7 @@ class _FailingWebApp(FastApiWebAppPlugin):
     return self.create_postponed_request(self.fail, {"input_value": input_value})
 
 
-class _PrivateWebApp(_FailingWebApp):
+class _ConfiguredWebApp(_FailingWebApp):
   """Select private exception handling through the subclass policy hook.
 
   Parameters
@@ -68,17 +68,19 @@ class _PrivateWebApp(_FailingWebApp):
 
   Returns
   -------
-  _PrivateWebApp
-    Plugin with private exception handling independent of its name.
+  _ConfiguredWebApp
+    Plugin that reads its test policy independently of its name.
 
   Examples
   --------
-  >>> _PrivateWebApp("private-lab")._is_private_inference()
-  True
+  >>> _ConfiguredWebApp("inference-lab")._is_private_inference()
+  False
   """
 
+  private_inference = False
+
   def _is_private_inference(self):
-    return True
+    return self.private_inference
 
 
 class TestFastApiWebAppPrivateErrorRedaction(unittest.TestCase):
@@ -102,40 +104,45 @@ class TestFastApiWebAppPrivateErrorRedaction(unittest.TestCase):
     for marker in (route, "input_value", REQUEST_CONTENT, "Traceback", "ValueError"):
       self.assertNotIn(marker, plugin.logged[0])
 
-  def test_generic_and_legacy_class_capabilities(self):
+  def test_generic_class_capability(self):
     self.assertIs(FastApiWebAppPlugin.PRIVATE_INFERENCE_REDACTED_EXCEPTIONS, True)
-    self.assertIs(FastApiWebAppPlugin.PHISHOPS_REDACTED_EXCEPTIONS, True)
 
-  def test_private_incoming_and_postponed_failures_are_generic(self):
-    for plugin_type, instance_id in (
-      (_FailingWebApp, "phishops-email-drafts"),
-      (_PrivateWebApp, "arbitrary-private-lab"),
-    ):
-      for route in ("work", "wait"):
-        with self.subTest(instance_id=instance_id, route=route):
-          self._assert_redacted(plugin_type(instance_id), route, "Internal server error.", 500)
+  def test_default_policy_never_reads_the_instance_identity(self):
+    plugin = _FailingWebApp("inference-lab")
+    plugin.get_instance_id = lambda: self.fail("Default policy consulted the instance ID.")
+    self.assertIs(plugin._is_private_inference(), False)
+
+  def test_opt_in_redacts_incoming_and_postponed_failures(self):
+    for route in ("work", "wait"):
+      with self.subTest(route=route):
+        plugin = _ConfiguredWebApp("inference-lab")
+        plugin.private_inference = True
+        self._assert_redacted(plugin, route, "Internal server error.", 500)
 
   def test_private_unknown_endpoint_stays_404(self):
+    plugin = _ConfiguredWebApp("inference-lab")
+    plugin.private_inference = True
     self._assert_redacted(
-      _PrivateWebApp("arbitrary-private-lab"), "synthetic-unregistered-route", "Not found.", 404,
+      plugin, "synthetic-unregistered-route", "Not found.", 404,
     )
 
   def test_ordinary_failures_retain_existing_body_status_and_diagnostics(self):
-    for route, status in (("work", 404), ("wait", 500), ("unknown", 404)):
-      with self.subTest(route=route):
-        plugin = _FailingWebApp("ordinary-web-app")
-        expected = (
-          "Endpoint 'unknown' not found in registered endpoints."
-          if route == "unknown" else f"{REQUEST_CONTENT} not found"
-        )
-        self.assertEqual(self._dispatch(plugin, route), {
-          "error": expected, "status_code": status, "logged": True,
-        })
-        [logged] = plugin.logged
-        self.assertIn(route, logged)
-        self.assertIn("Traceback", logged)
-        if route != "unknown":
-          self.assertIn("input_value", logged)
+    for plugin_type in (_FailingWebApp, _ConfiguredWebApp):
+      for route, status in (("work", 404), ("wait", 500), ("unknown", 404)):
+        with self.subTest(plugin_type=plugin_type.__name__, route=route):
+          plugin = plugin_type("inference-lab")
+          expected = (
+            "Endpoint 'unknown' not found in registered endpoints."
+            if route == "unknown" else f"{REQUEST_CONTENT} not found"
+          )
+          self.assertEqual(self._dispatch(plugin, route), {
+            "error": expected, "status_code": status, "logged": True,
+          })
+          [logged] = plugin.logged
+          self.assertIn(route, logged)
+          self.assertIn("Traceback", logged)
+          if route != "unknown":
+            self.assertIn("input_value", logged)
 
   def test_policy_failure_and_non_boolean_return_redact(self):
     def broken_policy():
@@ -158,7 +165,8 @@ class TestFastApiWebAppPrivateErrorRedaction(unittest.TestCase):
     def fail(input_value):
       raise UnprintableError(input_value)
 
-    plugin = _PrivateWebApp("arbitrary-private-lab")
+    plugin = _ConfiguredWebApp("inference-lab")
+    plugin.private_inference = True
     plugin._endpoints["work"] = fail
     self._assert_redacted(plugin, "work", "Internal server error.", 500)
     self.assertNotIn("UnprintableError", plugin.logged[0])

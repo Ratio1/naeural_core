@@ -104,8 +104,6 @@ class FastApiWebAppPlugin(BasePlugin):
 
   CONFIG = _CONFIG
   PRIVATE_INFERENCE_REDACTED_EXCEPTIONS = True
-  # Older Edge versions probe this capability for the legacy instance.
-  PHISHOPS_REDACTED_EXCEPTIONS = True
   
   @property
   def api_title(self):
@@ -1016,8 +1014,8 @@ class FastApiWebAppPlugin(BasePlugin):
   def _is_private_inference(self):
     """Determine whether to redact inference exceptions on this instance.
 
-    The default preserves the legacy private instance. Inference plugins can
-    override the hook to read their effective local configuration.
+    The base web app uses ordinary diagnostics. Inference plugins can override
+    the hook to read their effective local configuration.
 
     Parameters
     ----------
@@ -1032,7 +1030,7 @@ class FastApiWebAppPlugin(BasePlugin):
     --------
     >>> private = plugin._is_private_inference()  # doctest: +SKIP
     """
-    return self.get_instance_id() == 'phishops-email-drafts'
+    return False
 
   def _should_redact_inference_exception(self):
     """Permit detailed diagnostics only when the policy explicitly allows them.

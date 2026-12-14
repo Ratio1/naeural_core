@@ -54,7 +54,6 @@ class TestFastApiWebAppClientIp(unittest.TestCase):
     self.plugin = _build_harness_cls()()
     self.plugin._current_request_client_ip = None
     self.plugin.cfg_log_requests = False
-    self.plugin.get_instance_id = lambda: "ordinary-web-app"
     self.plugin.responses = []
     self.plugin.logged = []
     self.plugin.P = lambda msg, *args, **kwargs: self.plugin.logged.append(msg)

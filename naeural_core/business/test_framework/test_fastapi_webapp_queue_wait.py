@@ -84,7 +84,6 @@ class TestFastApiWebAppQueueWait(unittest.TestCase):
     plugin.cfg_max_queue_wait = 90
     plugin.cfg_max_incoming_requests = 1000
     plugin.cfg_log_requests = False
-    plugin.get_instance_id = lambda: "ordinary-web-app"
     plugin._client_queue = queue.Queue()
     plugin._incoming_requests = []
     plugin._incoming_lock = threading.Lock()

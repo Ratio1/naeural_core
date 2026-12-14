@@ -5,7 +5,7 @@ import time
 import weakref
 
 from naeural_core import constants as ct
-from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, STATELESS_REPLACEMENT_START
+from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, REPLACEMENT_STARTS
 from naeural_core.business.deployment_lifecycle import STATELESS_ABORT_QUERY
 from naeural_core.business.deployment_evidence import (
   REVIEWED_TARGET_KEY, WorkerRelinkVerification, coordinator_registered, verify_predecessor, verify_terminal_abort,
@@ -80,7 +80,7 @@ class ConfigCommandHandlers:
       # Dotted fields and updates without PLUGINS can still override a repaired stream.
       self.P(f"Ignored a legacy UPDATE_CONFIG for repaired Deeploy pipeline {stream_name!r}.", color="y")
       return
-    replacement_start = operation is not None and operation.get("action") == STATELESS_REPLACEMENT_START
+    replacement_start = operation is not None and operation.get("action") in REPLACEMENT_STARTS
     abort_query = operation is not None and operation.get("action") == STATELESS_ABORT_QUERY
     binding = operation.get("predecessor") if operation is not None else None
     if not replacement_start and isinstance(binding, dict) and REVIEWED_TARGET_KEY in binding:

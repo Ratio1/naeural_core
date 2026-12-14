@@ -20,6 +20,85 @@ _MQTT_IDENTITY_FIELDS = {
   COMMS.USER: ENVIRONMENT.EE_MQTT_USER,
   COMMS.PORT: ENVIRONMENT.EE_MQTT_PORT,
 }
+_MQTT_ASSIGNMENT_KEYS = {*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT, ENVIRONMENT.EE_MQTT_HOSTS}
+_ASSIGNED_MQTT_DEFAULT_PORT = 8883  # Stock Edge and the SDK use the same TLS port when the issuer omits it.
+
+
+def _mqtt_port(value):
+  """Normalize a supplied MQTT port number.
+
+  Parameters
+  ----------
+  value : object
+    Port from a signed reply or the runtime transport parameters.
+
+  Returns
+  -------
+  int or None
+    Validated port, or None for an invalid port.
+
+  Examples
+  --------
+  >>> _mqtt_port('8883')
+  8883
+  """
+  if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 5:
+    value = int(value)  # Match the decimal representation installed into the process environment.
+  return value if type(value) is int and 1 <= value <= 65535 else None  # Booleans are not port numbers.
+
+
+def _mqtt_assignment(grants):
+  """Validate the signed broker profile before replacing any private grants.
+
+  Parameters
+  ----------
+  grants : dict
+    Fields in the authenticated startup reply.
+
+  Returns
+  -------
+  dict or None
+    Immutable-endpoint profile fields, or None for an incomplete or invalid assignment.
+
+  Examples
+  --------
+  >>> _mqtt_assignment({'EE_MQTT_PORT': 8883}) is None
+  True
+  """
+  if not _MQTT_ASSIGNMENT_KEYS.intersection(grants):
+    return {}  # Some verified replies carry only non-MQTT grants, including a revocation clear.
+  host, user, password = (grants.get(key) for key in (ENVIRONMENT.EE_MQTT_HOST, ENVIRONMENT.EE_MQTT_USER,
+                                                     ENVIRONMENT.EE_MQTT))
+  if (not all(isinstance(value, str) and value.strip() and '\0' not in value for value in (host, user, password))
+      or any(char.isspace() for char in host)):
+    return None  # Never complete an assigned identity with locally configured host, user or password.
+  raw_port = grants.get(ENVIRONMENT.EE_MQTT_PORT)
+  port = _ASSIGNED_MQTT_DEFAULT_PORT if raw_port is None else _mqtt_port(raw_port)
+  if port is None:
+    return None  # Only an absent or JSON-null port has the stock default.
+  hosts = grants.get(ENVIRONMENT.EE_MQTT_HOSTS)
+  if isinstance(hosts, str):
+    try:
+      hosts = json.loads(hosts)  # Preserve the accepted legacy JSON representation of a candidate list.
+    except ValueError:
+      return None
+  if hosts is None:
+    hosts = ()  # An omitted signed candidate list authorizes no fallback endpoints.
+  if (not isinstance(hosts, (list, tuple)) or any(not isinstance(value, str) or not value
+      or '\0' in value or any(char.isspace() for char in value) for value in hosts)):
+    return None
+  secured = {key: grants.get(key) for key in (ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED)}
+  if any(value is not None and str(value).strip().upper() not in ('0', '1', 'FALSE', 'TRUE')
+         for value in secured.values()):
+    return None  # An unrecognized trust flag must not silently authorize plaintext.
+  certificate = grants.get(ENVIRONMENT.EE_MQTT_CERT)
+  if certificate is not None and (not isinstance(certificate, str) or '\0' in certificate):
+    return None  # A signed CA setting is a path, with an empty value allowed for the normal trust fallback.
+  return {
+    ENVIRONMENT.EE_MQTT_HOST: host, ENVIRONMENT.EE_MQTT_USER: user, ENVIRONMENT.EE_MQTT_PORT: port,
+    ENVIRONMENT.EE_MQTT_HOSTS: tuple(hosts),  # Store the accepted candidate sequence independently of the reply.
+    **secured,
+  }
 
 
 def _relay_credentials(grants):
@@ -70,7 +149,7 @@ class RuntimeDauthCredentials:
   Examples
   --------
   >>> holder = RuntimeDauthCredentials()
-  >>> holder.accept({"EE_SUPERVISOR": False})
+  >>> _ = holder.accept({"EE_SUPERVISOR": False})
   >>> holder.get("EE_MQTT") is None
   True
   """
@@ -95,11 +174,14 @@ class RuntimeDauthCredentials:
 
     Returns
     -------
-    None
+    dict or None
+      Accepted environment settings with a canonical MQTT profile, or None
+      when Core should try again with the same node identity.
 
     Examples
     --------
     >>> RuntimeDauthCredentials().accept({"EE_SUPERVISOR": False})
+    {'EE_SUPERVISOR': False}
     """
     supervisor = verified_grants.get("EE_SUPERVISOR") is True  # Stock dAuth signs a boolean role flag.
     # Replace the snapshot in one assignment so re-serving and restart readers see one generation.
@@ -108,23 +190,34 @@ class RuntimeDauthCredentials:
       if key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS and isinstance(value, str) and value.strip()
       and (supervisor or not key.startswith(_TUNNEL_PREFIX))
     }
-    # Capture routing and trust requirements from the same reply as the password.
-    broker = {key: verified_grants.get(key) for key in (
-      *_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS, ENVIRONMENT.EE_SECURED, ENVIRONMENT.EE_MQTT_SECURED
-    )}
-    hosts = broker[ENVIRONMENT.EE_MQTT_HOSTS]
-    if isinstance(hosts, list):
-      broker[ENVIRONMENT.EE_MQTT_HOSTS] = tuple(hosts)  # Keep the accepted candidate sequence immutable.
+    broker = _mqtt_assignment(verified_grants)  # Validate even when no transport has been constructed yet.
     with self.__refresh_lock:
-      if self.__latest is not None:
-        previous = self.__latest[0]
-        retired = set(previous.values()) - set(credentials.values())
-        if previous.get("EE_IPFS_API_KEY_BASE64") != credentials.get("EE_IPFS_API_KEY_BASE64"):
-          retired.add(_relay_credentials(previous)[1])  # A launcher alias may contain the decoded password.
-        retired.discard("")  # An absent relay value is not a credential.
-        if retired:
-          self.__retired.remember(retired)  # Record before publishing the replacement generation.
+      if broker is None:
+        if verified_grants.get("EE_SUPERVISOR") is False:
+          # An authenticated worker role clears oracle-only tunnel grants independently of MQTT validation.
+          previous, assigned = self.__latest or (self.__local, None)
+          self.__retired.remember(value for key, value in previous.items() if key.startswith(_TUNNEL_PREFIX) and value)
+          retained = {key: value for key, value in previous.items() if not key.startswith(_TUNNEL_PREFIX)}
+          if assigned is None:
+            self.__local = retained  # Preserve the original local broker fallback until the first usable reply.
+          else:
+            self.__latest = retained, assigned  # Keep the worker's existing broker assignment together.
+        return None  # The caller leaves the existing broker environment untouched and retries.
+      previous = self.__local if self.__latest is None else self.__latest[0]
+      local_updater = {key: value for key, value in self.__local.items() if key == 'EE_GITVER'}
+      retired = set(previous.values()) - set(credentials.values()) - set(local_updater.values())
+      if previous.get("EE_IPFS_API_KEY_BASE64") != credentials.get("EE_IPFS_API_KEY_BASE64"):
+        retired.add(_relay_credentials(previous)[1])  # A launcher alias may contain the decoded password.
+      retired.discard("")  # An absent relay value is not a credential.
+      if retired:
+        self.__retired.remember(retired)  # Record before publishing the replacement generation.
       self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
+      self.__local = local_updater  # The remaining bootstrap values can be matched through fingerprints alone.
+    settings = {key: value for key, value in verified_grants.items() if key not in dAuth.DAUTH_CREDENTIAL_ENV_KEYS}
+    if broker:
+      # Strict config replacement and old environment readers must see the same identity as the holder.
+      settings.update({key: broker[key] for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)})
+    return settings
 
   def get(self, key):
     """Read one credential for an authorized consumer.
@@ -223,7 +316,10 @@ class RuntimeDauthCredentials:
       return None  # An incomplete assignment cannot authorize a destination for the password.
     for field, key in _MQTT_IDENTITY_FIELDS.items():
       value = broker.get(key)
-      if value and str(params.get(field)) != str(value):
+      actual = params.get(field)
+      if latest is not None and field == COMMS.PORT:
+        actual = _mqtt_port(actual)  # Use the same parser as the verified assignment.
+      if value and str(actual) != str(value):
         return None  # A custom broker or login requires its own configured password.
     secured = broker.get(ENVIRONMENT.EE_MQTT_SECURED)
     if secured is None:

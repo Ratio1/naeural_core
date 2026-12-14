@@ -9,7 +9,7 @@ from naeural_core.config.runtime_dauth_credentials import dauth_redaction_values
 from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin
 from naeural_core.business.mixins_libs.cloudflare_mixin import _CloudflareMixinPlugin
 from naeural_core.utils.process_credentials import (
-  child_environment, launch_with_tunnel_token, redact_command, redact_credential_output,
+  child_environment, launch_with_tunnel_token, read_credential_output, redact_command,
 )
 
 
@@ -99,13 +99,15 @@ class BaseTunnelEnginePlugin(
       return self.get_cloudflare_token()
     return None
 
-  def _redact_dauth_output(self, output):
-    """Mask node dAuth credentials when forwarding child output.
+  def _read_dauth_output(self, reader, final=False):
+    """Forward safe output from one child pipe.
 
     Parameters
     ----------
-    output : str
-      Text read from a child process.
+    reader : LogReader
+      Reader for one child's stdout or stderr.
+    final : bool, optional
+      Flush anything still pending when releasing the reader.
 
     Returns
     -------
@@ -114,11 +116,11 @@ class BaseTunnelEnginePlugin(
 
     Examples
     --------
-    >>> plugin._redact_dauth_output('ordinary status')  # doctest: +SKIP
+    >>> plugin._read_dauth_output(reader)  # doctest: +SKIP
     'ordinary status'
     """
-    known = dauth_redaction_values(getattr(self, 'global_shmem', None))
-    return redact_credential_output(output, known)
+    known = dauth_redaction_values(getattr(self, 'global_shmem', None))  # Include grants retired after launch.
+    return read_credential_output(reader, known, final=final)
 
   def use_cloudflare(self):
     """
@@ -412,8 +414,20 @@ class BaseTunnelEnginePlugin(
     return process_stopped and readers_stopped
 
   def _cleanup_tunnel_log_readers(self):
-    """
-    Clean up tunnel LogReaders like in base web app.
+    """Stop tunnel readers and forward any remaining safe output.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True when no reader remains active.
+
+    Examples
+    --------
+    >>> plugin._cleanup_tunnel_log_readers()  # doctest: +SKIP
     """
     result = True
     if hasattr(self, 'dct_logs_reader') and 'tunnel' in self.dct_logs_reader:
@@ -423,10 +437,9 @@ class BaseTunnelEnginePlugin(
         try:
           reader_stopped = logs_reader.stop()
           result = reader_stopped and result
-          # Read any remaining logs
-          logs = logs_reader.get_next_characters()
+          logs = self._read_dauth_output(logs_reader, final=reader_stopped)
           if len(logs) > 0:
-            self.on_log_handler(self._redact_dauth_output(logs))  # The final drain can still contain a retired alias.
+            self.on_log_handler(logs)  # Tunnel status discovery receives only redacted output.
         except Exception as exc:
           reader_stopped = False
           result = False
@@ -442,10 +455,9 @@ class BaseTunnelEnginePlugin(
         try:
           reader_stopped = err_logs_reader.stop()
           result = reader_stopped and result
-          # Read any remaining error logs
-          err_logs = err_logs_reader.get_next_characters()
+          err_logs = self._read_dauth_output(err_logs_reader, final=reader_stopped)
           if len(err_logs) > 0:
-            self.P(f"[stderr][tunnel]: {self._redact_dauth_output(err_logs)}")
+            self.P(f"[stderr][tunnel]: {err_logs}")
         except Exception as exc:
           reader_stopped = False
           result = False
@@ -456,23 +468,34 @@ class BaseTunnelEnginePlugin(
     return result
 
   def read_tunnel_logs(self):
-    """
-    Read tunnel logs from LogReaders like in base web app.
+    """Drain the tunnel's redacted stdout and stderr separately.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> plugin.read_tunnel_logs()  # doctest: +SKIP
     """
     if hasattr(self, 'dct_logs_reader') and 'tunnel' in self.dct_logs_reader:
       logs_reader = self.dct_logs_reader.get('tunnel')
       if logs_reader is not None:
-        logs = logs_reader.get_next_characters()
+        logs = self._read_dauth_output(logs_reader)
         if len(logs) > 0:
-          self.on_log_handler(self._redact_dauth_output(logs))
+          self.on_log_handler(logs)
       # end if logs_reader
 
     if hasattr(self, 'dct_err_logs_reader') and 'tunnel' in self.dct_err_logs_reader:
       err_logs_reader = self.dct_err_logs_reader.get('tunnel')
       if err_logs_reader is not None:
-        err_logs = err_logs_reader.get_next_characters()
+        err_logs = self._read_dauth_output(err_logs_reader)
         if len(err_logs) > 0:
-          self.P(f"[stderr][tunnel]: {self._redact_dauth_output(err_logs)}")
+          self.P(f"[stderr][tunnel]: {err_logs}")
       # end if err_logs_reader
     return
 

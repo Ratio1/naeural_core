@@ -504,11 +504,25 @@ class BaseWebAppPlugin(
 
   # logs handling methods
   def __maybe_print_all_logs(self, indent=35):
+    """Forward safely drained output to the live logs and status handlers.
+
+    Parameters
+    ----------
+    indent : int, optional
+      Number of spaces used in the diagnostic display.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> plugin._BaseWebAppPlugin__maybe_print_all_logs()  # doctest: +SKIP
+    """
     for key, logs_reader in self.dct_logs_reader.items():
       if logs_reader is not None:
-        logs = logs_reader.get_next_characters()
+        logs = self._read_dauth_output(logs_reader)  # Apply masking before the handler, logger and status buffer.
         if len(logs) > 0:
-          logs = self._redact_dauth_output(logs)  # Keep private values out of the logger and status buffers.
           self.on_log_handler(logs, key)
           need_to_print_logs = False
           if self.cfg_supress_logs_after_interval is None:
@@ -533,9 +547,8 @@ class BaseWebAppPlugin(
 
     for key, err_logs_reader in self.dct_err_logs_reader.items():
       if err_logs_reader is not None:
-        err_logs = err_logs_reader.get_next_characters()
+        err_logs = self._read_dauth_output(err_logs_reader)  # Keep each child's stderr state independent of stdout.
         if len(err_logs) > 0:
-          err_logs = self._redact_dauth_output(err_logs)
           self.on_log_handler(err_logs, key)
           indented_err_logs = self.indent_strings(err_logs, indent=indent)
           self.P(f"Showing error logs [{key}]:\n{indented_err_logs}")
@@ -543,20 +556,35 @@ class BaseWebAppPlugin(
     return
 
 
-  def __maybe_print_key_logs(self, key):
+  def __maybe_print_key_logs(self, key, final=False):
+    """Print safely drained output for one command during teardown.
+
+    Parameters
+    ----------
+    key : str
+      Command key identifying the stdout and stderr readers.
+    final : bool, optional
+      Flush each reader before it is released.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> plugin._BaseWebAppPlugin__maybe_print_key_logs('start_0', final=True)  # doctest: +SKIP
+    """
     logs_reader = self.dct_logs_reader.get(key)
     if logs_reader is not None:
-      logs = logs_reader.get_next_characters()
+      logs = self._read_dauth_output(logs_reader, final=final)
       if len(logs) > 0:
-        logs = self._redact_dauth_output(logs)  # The shutdown drain uses the same masking as the live reader.
         self.P(f"[stdout][{key}]: {logs}")
         self.logs.append(f"[{key}]: {logs}")
 
     err_logs_reader = self.dct_err_logs_reader.get(key)
     if err_logs_reader is not None:
-      err_logs = err_logs_reader.get_next_characters()
+      err_logs = self._read_dauth_output(err_logs_reader, final=final)
       if len(err_logs) > 0:
-        err_logs = self._redact_dauth_output(err_logs)
         self.P(f"[stderr][{key}]: {err_logs}")
         self.err_logs.append(f"[{key}]: {err_logs}")
     return
@@ -574,6 +602,21 @@ class BaseWebAppPlugin(
     return logs, err_logs
 
   def __maybe_read_and_stop_key_log_readers(self, key):
+    """Close both readers and flush the command's remaining output.
+
+    Parameters
+    ----------
+    key : str
+      Command key identifying the readers to release.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> plugin._BaseWebAppPlugin__maybe_read_and_stop_key_log_readers('start_0')  # doctest: +SKIP
+    """
     if self.cfg_debug_web_app:
       self.P(f"Reading and stopping log readers for key {key}...")
     # endif debug web app
@@ -589,7 +632,7 @@ class BaseWebAppPlugin(
         self.P(f"Stopping error log reader for key {key}...")
       err_logs_reader.stop()
 
-    self.__maybe_print_key_logs(key)
+    self.__maybe_print_key_logs(key, final=True)  # No later drain will use these readers.
 
     self.dct_logs_reader.pop(key, None)
     self.dct_err_logs_reader.pop(key, None)

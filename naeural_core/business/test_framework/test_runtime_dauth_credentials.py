@@ -19,6 +19,29 @@ from naeural_core.utils.process_credentials import (
 )
 
 
+def _mqtt_grant(password, **values):
+  """Build a synthetic broker assignment.
+
+  Parameters
+  ----------
+  password : str
+    Synthetic password for the assigned broker account.
+  **values : dict
+    Other signed settings or replacements for default fixture fields.
+
+  Returns
+  -------
+  dict
+    Profile in the same shape as an authenticated dAuth reply.
+
+  Examples
+  --------
+  >>> _mqtt_grant('synthetic-value')['EE_MQTT_PORT']
+  8883
+  """
+  return {'EE_MQTT': password, 'EE_MQTT_HOST': 'broker', 'EE_MQTT_USER': 'account', 'EE_MQTT_PORT': 8883, **values}
+
+
 class TestRuntimeDauthCredentials(unittest.TestCase):
   """Check credential custody across local bootstrap and new grant generations."""
 
@@ -29,11 +52,13 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       holder = RuntimeDauthCredentials()
       self.assertEqual(holder.get(cloudflare_key), 'local-tunnel')
       self.assertFalse(os.environ)  # Only the explicitly provisioned stock inputs were present.
-      holder.accept({'EE_SUPERVISOR': True, 'EE_MQTT': 'remote-mqtt', cloudflare_key: 'remote-tunnel'})
+      holder.accept(_mqtt_grant('remote-mqtt', EE_SUPERVISOR=True, **{cloudflare_key: 'remote-tunnel'}))
       self.assertEqual(holder.snapshot(('EE_MQTT', cloudflare_key)), {
         'EE_MQTT': 'remote-mqtt', cloudflare_key: 'remote-tunnel',
       })
-      holder.accept({'EE_SUPERVISOR': False, 'EE_MQTT': None, cloudflare_key: 'unentitled-tunnel'})
+      self.assertNotIn('local-mqtt', holder.redaction_values())
+      self.assertEqual(redact_command('prefix-local-mqtt', {}, holder.redaction_values()), 'prefix-[REDACTED]')
+      holder.accept({'EE_SUPERVISOR': False, cloudflare_key: 'unentitled-tunnel'})
       self.assertEqual(holder.snapshot(('EE_MQTT', cloudflare_key, 'EE_GITVER')), {'EE_GITVER': 'local-git'})
       self.assertEqual(RuntimeDauthCredentials().snapshot(('EE_GITVER',)), {})  # A separate node sees no prior values.
 
@@ -89,7 +114,7 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
     relay = base64.b64encode(b'relay-user:relay-pass').decode()
     with patch.dict(os.environ, clear=True):
       holder = RuntimeDauthCredentials()
-      holder.accept({'EE_MQTT': 'broker-pass', 'EE_SWARM_KEY_CONTENT_BASE64': 'swarm', 'EE_IPFS_API_KEY_BASE64': relay})
+      holder.accept(_mqtt_grant('broker-pass', EE_SWARM_KEY_CONTENT_BASE64='swarm', EE_IPFS_API_KEY_BASE64=relay))
       self.assertEqual(holder.r1fs_parameters(), {
         'base64_swarm_key': 'swarm', 'ipfs_api_key_username': 'relay-user', 'ipfs_api_key_password': 'relay-pass',
       })
@@ -122,7 +147,7 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       holder.accept(initial)
       holder.accept(initial)  # Identical replies must not add another retired generation.
       for generation in range(24):
-        holder.accept({'EE_MQTT': f'other-generation-{generation:02d}', 'EE_SUPERVISOR': False})
+        holder.accept(_mqtt_grant(f'other-generation-{generation:02d}', EE_SUPERVISOR=False))
       self.assertEqual(holder.snapshot((tunnel_key, 'EE_IPFS_API_KEY_BASE64')), {})
       known = holder.redaction_values()
       self.assertNotIn('private-tunnel-secret', known)  # The redactor holds a fingerprint rather than plaintext.
@@ -131,6 +156,10 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       self.assertEqual(remove_credential_aliases(aliases, known), {'UNRELATED': 'local'})
       self.assertNotIn('private-relay-secret', redact_environment_value(aliases['RELAY'], known))
       self.assertNotIn('private-tunnel-secret', redact_command(['tool', aliases['LEGACY']], {}, known)[1])
+      self.assertEqual(redact_environment_value('PRIVATE-RELAY-SECRET', known), '[REDACTED]')
+      self.assertEqual(redact_command('prefix-PrIvAtE-TuNnEl-SeCrEt', {}, known), 'prefix-[REDACTED]')
+      self.assertEqual(child_environment({'MODE': 'PRIVATE-RELAY-SECRET'}, extra_values=known),
+                       {'MODE': 'PRIVATE-RELAY-SECRET'})  # Child environment matching remains literal.
 
   def test_short_retired_value_preserves_independent_essential_paths(self):
     """Keep ordinary PATH and HOME when a short credential overlaps the path.
@@ -151,7 +180,7 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
     paths = {'PATH': '/usr/bin', 'HOME': '/public/bin'}
     with patch.dict(os.environ, clear=True), patch('naeural_core.utils.process_credentials._system_child_path', paths.get):
       holder = RuntimeDauthCredentials()
-      holder.accept({'EE_MQTT': 'bin'})
+      holder.accept(_mqtt_grant('bin'))
       holder.accept({})  # A verified role reduction retains no usable password.
       known = holder.redaction_values()
       self.assertEqual(remove_credential_aliases({**paths, 'ALIAS': 'prefix-bin'}, known), paths)
@@ -176,25 +205,27 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
     secrets = ('startup-password', 'first-rotation', 'second-rotation')
     with patch.dict(os.environ, clear=True):
       holder = RuntimeDauthCredentials()
-      holder.accept({'EE_MQTT': secrets[0]})
+      holder.accept(_mqtt_grant(secrets[0]))
       barrier = Barrier(2)
 
       def refresh(secret):
         barrier.wait(timeout=3)  # Make both replacements contend for the same holder.
-        holder.accept({'EE_MQTT': secret})
+        holder.accept(_mqtt_grant(secret))
 
       with ThreadPoolExecutor(max_workers=2) as workers:
         list(workers.map(refresh, secrets[1:]))
       self.assertIn(holder.get('EE_MQTT'), secrets[1:])
       self.assertNotIn(secrets[0], holder.snapshot(('EE_MQTT',)).values())
       output = 'kept status ' + ' '.join(f'prefix-{value}' for value in secrets)
-      reader = Mock()
-      reader.stop.return_value = True
-      reader.get_next_characters.return_value = output
-      component = SimpleNamespace(global_shmem={DAUTH_CREDENTIALS_KEY: holder}, dct_logs_reader={'tunnel': reader},
-                                  dct_err_logs_reader={'tunnel': reader}, logs=[], err_logs=[], P=Mock(),
+      stdout = Mock(exited=False)
+      stderr = Mock(exited=False)
+      for reader in (stdout, stderr):
+        reader.stop.return_value = True
+        reader.get_next_characters.return_value = output
+      component = SimpleNamespace(global_shmem={DAUTH_CREDENTIALS_KEY: holder}, dct_logs_reader={'tunnel': stdout},
+                                  dct_err_logs_reader={'tunnel': stderr}, logs=[], err_logs=[], P=Mock(),
                                   on_log_handler=Mock())
-      component._redact_dauth_output = MethodType(BaseTunnelEnginePlugin._redact_dauth_output, component)
+      component._read_dauth_output = MethodType(BaseTunnelEnginePlugin._read_dauth_output, component)
       BaseWebAppPlugin._BaseWebAppPlugin__maybe_print_key_logs(component, 'tunnel')
       self.assertTrue(BaseTunnelEnginePlugin._cleanup_tunnel_log_readers(component))
       for record in (str(component.P.call_args_list), str(component.on_log_handler.call_args_list),
@@ -202,6 +233,62 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
         self.assertIn('kept status', record)
         for value in secrets:
           self.assertNotIn(value, record)
+
+  def test_separate_app_and_tunnel_drains_keep_streams_redacted(self):
+    """Protect mixed-case active, retired and truncated literals in each output stream.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Status and logger checks exercise the consumers of the live and final drains.
+    """
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept(_mqtt_grant('Retired-Žsecret'))
+      holder.accept(_mqtt_grant('Fresh-Credential'))
+      stdout, stderr, tunnel_out, tunnel_err = (Mock(exited=False) for _ in range(4))
+      for reader, chunks in (
+        (stdout, [b'app out: RETIRED-\xc5', b'\xbdSECRET\nend Fre', b'']),
+        (stderr, [b'app error: FresH-', b'CREdential\nend Reti', b'']),
+        (tunnel_out, [b'tunnel status: RETI', b'RED-\xc5\xbdsecret\n', b'ordinary status']),
+        (tunnel_err, [b'tunnel error: Fresh-', b'Credential\n', b'end FREsh-']),
+      ):
+        reader.get_next_characters.side_effect = chunks  # Each chunk is observed in a distinct drain.
+        reader.stop.return_value = True
+      component = SimpleNamespace(global_shmem={DAUTH_CREDENTIALS_KEY: holder},
+                                  dct_logs_reader={'start_0': stdout}, dct_err_logs_reader={'start_0': stderr},
+                                  cfg_supress_logs_after_interval=None, cfg_debug_web_app=False, logs=[], err_logs=[],
+                                  _BaseWebAppPlugin__first_log_displayed=None, P=Mock(), on_log_handler=Mock(),
+                                  indent_strings=lambda text, indent: text, time=lambda: 1)
+      component._read_dauth_output = MethodType(BaseTunnelEnginePlugin._read_dauth_output, component)
+      component._BaseWebAppPlugin__maybe_print_key_logs = MethodType(
+        BaseWebAppPlugin._BaseWebAppPlugin__maybe_print_key_logs, component)
+      for _ in range(2):
+        BaseWebAppPlugin._BaseWebAppPlugin__maybe_print_all_logs(component)
+      # Natural EOF flushes a short ambiguous suffix as ordinary output; explicit stop masks a distinctive suffix.
+      stdout.exited = True
+      BaseWebAppPlugin._BaseWebAppPlugin__maybe_read_and_stop_key_log_readers(component, 'start_0')
+      component.dct_logs_reader['tunnel'] = tunnel_out
+      component.dct_err_logs_reader['tunnel'] = tunnel_err
+      for _ in range(2):
+        BaseTunnelEnginePlugin.read_tunnel_logs(component)
+      self.assertTrue(BaseTunnelEnginePlugin._cleanup_tunnel_log_readers(component))
+      self.assertEqual(''.join(component.logs), '[start_0]: app out: [start_0]: [REDACTED]\nend [start_0]: Fre')
+      self.assertEqual(''.join(component.err_logs), '[start_0]: app error: [start_0]: [REDACTED]\nend [start_0]: [REDACTED]')
+      web_and_tunnel_status = ''.join(call.args[0] for call in component.on_log_handler.call_args_list)
+      self.assertIn('tunnel status: [REDACTED]\nordinary status', web_and_tunnel_status)
+      log_text = '\n'.join(call.args[0] for call in component.P.call_args_list)
+      self.assertIn('[stderr][tunnel]: end [REDACTED]', log_text)
+      for text in (web_and_tunnel_status, log_text):
+        for fragment in ('RETIRED-', 'FRESH-', 'RETI', 'ŽSECRET', 'CREDENTIAL'):
+          self.assertNotIn(fragment, text.upper())
 
 
 class TestServingR1fsCredentials(unittest.TestCase):

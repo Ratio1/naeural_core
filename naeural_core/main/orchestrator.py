@@ -1,4 +1,5 @@
 #global dependencies
+import json
 import re
 import os
 import traceback
@@ -385,6 +386,10 @@ class Orchestrator(DecentrAIObject,
     "busy" is retried once instead of ending dAuth. Before, every round could make five tries, so a round
     started just before the limit could overrun it by a whole five-try round.
 
+    Parameters
+    ----------
+    None
+
     Returns
     -------
     None
@@ -411,6 +416,10 @@ class Orchestrator(DecentrAIObject,
     is running when the time limit passes ends there, within a second, and no round follows it: the node
     continues about 900 s after it began to ask, as it did with the short pauses, and not up to 300 s later.
 
+    The private credential holder validates signed broker assignments before any returned environment
+    values take effect. An unusable MQTT assignment retries like an empty reply. A signed worker role
+    takes effect immediately so a prior oracle cannot keep its exclusive grants.
+
     Examples
     --------
     >>> self._check_and_complete_environment_variables()   # refused: rounds at about 0, 22, 67, 157, 337, 637 s
@@ -425,6 +434,7 @@ class Orchestrator(DecentrAIObject,
     dct_env_output = None
     # Older Edge issuer plugins still look for their provisioning in the environment.
     credentials = get_dauth_credentials(getattr(self, '_app_shmem', None))
+    installed = {}  # Only an accepted nonempty reply reaches config reload.
     # A stop requested during start-up (request_stop, called by the SIGTERM handler) ends the wait: no new
     # round starts, so a node that is asked to stop does not keep waiting for dAuth up to the time limit.
     while not done and (time() - start_ts) < CHECK_AND_COMPLETE_TIMEOUT and self._return_code is None:
@@ -432,7 +442,7 @@ class Orchestrator(DecentrAIObject,
       self._maybe_announce_node_key()
       dct_env_output = self.blockchain_manager.dauth_autocomplete(
         dauth_endp=None,  # get automatically
-        add_env=True,
+        add_env=credentials is None,  # Core installs the operating fields after validating the private reply.
         private_credentials=credentials is not None,  # Enable private intake with the matching Edge consumers.
         debug=False,
         # Five tries in the first round; each later round sends at most two requests, so one failure that is
@@ -449,8 +459,18 @@ class Orchestrator(DecentrAIObject,
         rotated_revoked_key = True
         dct_env_output = {}  # Only an accepted reply for the new identity can finish bootstrap.
       elif credentials is not None and dct_env_output:
-        credentials.accept(dct_env_output)  # Failed and busy requests preserve the previous accepted state.
-      # Will be None in case of bad URL. In that case there is no need to reattempt it.
+        accepted = credentials.accept(dct_env_output)  # Busy or failed requests never reach the holder.
+        if accepted is None:
+          if dct_env_output.get("EE_SUPERVISOR") is False:
+            os.environ["EE_SUPERVISOR"] = "false"  # Honor role changes even when the new broker cannot be used.
+          self.P("Ignoring dAuth reply with an incomplete or invalid MQTT assignment. Retrying.", color='r')
+          dct_env_output = {}  # Use the existing stop-aware startup retry and preserve the previous broker.
+        else:
+          # Keep the SDK's legacy encoding for operating settings while the private snapshot holds credentials.
+          os.environ.update({key: value if isinstance(value, str) else json.dumps(value)
+                             for key, value in accepted.items()})
+          installed = accepted
+      # None ends requests, an accepted reply completes setup and an empty reply retries.
       done = (dct_env_output is None) or (isinstance(dct_env_output, dict) and len(dct_env_output) > 0)
 
       if not done:
@@ -484,10 +504,9 @@ class Orchestrator(DecentrAIObject,
              f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). {detail}')
 
     if dct_env_output is not None and len(dct_env_output) > 0:
-      # Show only operating keys that were actually installed into the process environment.
-      installed = set(dct_env_output)
-      if credentials is not None:
-        installed -= ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS
+      # Show operating keys only, including the defaulted port installed by the private path.
+      if credentials is None:
+        installed = dct_env_output  # The SDK installed the legacy response directly.
       self.P(f'Reloading config due to dAuth modification of following env vars: {sorted(installed)}')
       self.log.reload_config()
       self.P("Config reloaded.")

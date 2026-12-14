@@ -109,6 +109,47 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       self.assertEqual(node_mqtt_parameters(shmem, custom_failover), custom_failover)
       self.assertEqual(params['PASS'], '$EE_MQTT')
 
+  def test_incomplete_broker_reply_still_applies_independent_role_and_grant_changes(self):
+    """Apply verified oracle grant changes independently of a rejected broker assignment.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A protocol oracle can lose its dAuth-only grant and still get ordinary oracle tunnels.
+    """
+    dAuth_tunnel = 'EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER'
+    protocol_tunnel = 'EE_CLOUDFLARE_TOKEN_DEEPLOY_MANAGER'
+    with patch.dict(os.environ, {'EE_GITVER': 'local-updater'}, clear=True):
+      holder = RuntimeDauthCredentials()
+      partial = _mqtt_grant('unusable-profile-secret', EE_MQTT_HOST='', EE_SUPERVISOR=True, **{
+        protocol_tunnel: 'rotated-protocol-tunnel', 'EE_IPFS_API_KEY_BASE64': None,
+      })
+      self.assertIsNone(holder.accept(partial))
+      self.assertIsNone(holder.get(protocol_tunnel))  # An initial unusable profile still needs bootstrap.
+      broker_pass = 'previous-broker-password'
+      relay = base64.b64encode(b'user:withdrawn-relay-password').decode()
+      holder.accept(_mqtt_grant(broker_pass, EE_GITVER='remote-updater', EE_SUPERVISOR=True, **{
+        dAuth_tunnel: 'withdrawn-dauth-tunnel', protocol_tunnel: 'previous-protocol-tunnel',
+        'EE_IPFS_API_KEY_BASE64': relay,
+      }))
+      self.assertIsNone(holder.accept(partial))
+      self.assertEqual(holder.get('EE_MQTT'), broker_pass)
+      self.assertEqual(holder.get(protocol_tunnel), 'rotated-protocol-tunnel')
+      self.assertIsNone(holder.get(dAuth_tunnel))  # The signed protocol role survived, but dAuth membership did not.
+      self.assertIsNone(holder.get('EE_IPFS_API_KEY_BASE64'))  # Explicitly withdrawn independent grants also expire.
+      self.assertEqual(holder.get('EE_GITVER'), 'local-updater')
+      known = holder.redaction_values()
+      for secret in ('withdrawn-dauth-tunnel', 'previous-protocol-tunnel', 'withdrawn-relay-password'):
+        self.assertNotIn(secret, known)
+        self.assertEqual(redact_command(secret.upper(), {}, known), '[REDACTED]')
+
   def test_r1fs_arguments_are_fresh_and_include_no_other_grants(self):
     """Pass only the swarm key and decoded relay credentials to a serving worker."""
     relay = base64.b64encode(b'relay-user:relay-pass').decode()
@@ -289,6 +330,38 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
       for text in (web_and_tunnel_status, log_text):
         for fragment in ('RETIRED-', 'FRESH-', 'RETI', 'ŽSECRET', 'CREDENTIAL'):
           self.assertNotIn(fragment, text.upper())
+
+  def test_overlapping_current_and_retired_literals_survive_separate_drains_and_rotation(self):
+    """Keep the overlapping tail of two credentials out of stream diagnostics.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The stream recognizes an already masked prefix when the retired literal completes.
+    """
+    with patch.dict(os.environ, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept(_mqtt_grant('part-shared:older'))
+      holder.accept(_mqtt_grant('active-part-shared'))
+      reader = Mock(exited=False)
+      reader.get_next_characters.side_effect = [b'ready: active-PART-shared', b':older and ', b'healthy\n']
+      reader.stop.return_value = True
+      component = SimpleNamespace(global_shmem={DAUTH_CREDENTIALS_KEY: holder}, dct_logs_reader={'tunnel': reader},
+                                  dct_err_logs_reader={}, P=Mock(), on_log_handler=Mock())
+      component._read_dauth_output = MethodType(BaseTunnelEnginePlugin._read_dauth_output, component)
+      BaseTunnelEnginePlugin.read_tunnel_logs(component)
+      holder.accept(_mqtt_grant('replacement-password'))  # The current value also retires before the second drain.
+      BaseTunnelEnginePlugin.read_tunnel_logs(component)
+      self.assertTrue(BaseTunnelEnginePlugin._cleanup_tunnel_log_readers(component))
+      self.assertEqual(''.join(call.args[0] for call in component.on_log_handler.call_args_list),
+                       'ready: [REDACTED] and healthy\n')
 
 
 class TestServingR1fsCredentials(unittest.TestCase):

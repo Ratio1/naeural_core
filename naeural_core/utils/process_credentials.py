@@ -690,6 +690,7 @@ class _CredentialOutputStream:
   def __init__(self):
     self.__decode = getincrementaldecoder('utf-8')(errors='replace')  # A UTF-8 character may straddle drain calls.
     self.__tail = ''  # Only an undecided suffix can remain after a drain.
+    self.__masked = 0  # Leading characters of that suffix already covered by an emitted marker.
     self.__left = ' '  # One synthetic alphanumeric or non-alphanumeric boundary for short literals.
 
   def redact(self, chunk, credentials, final=False):
@@ -740,19 +741,20 @@ class _CredentialOutputStream:
       pending = 0  # Keep ordinary truncated output when it only shares a few ambiguous characters.
     cut = len(text) - pending
     matcher = _literal_matcher(_credential_literals(credentials, (text,), ignore_case=True))
-    parts, scanned = [], 1  # The first character supplies lookbehind and is never part of the output.
+    parts, covered = [], 1 + self.__masked  # The first character supplies lookbehind and never reaches the output.
     if matcher is not None:
-      for match in matcher.finditer(text, 1):
-        if match.start() >= cut:
-          break  # The same start can still match a longer credential, or need a short literal's right boundary.
-        parts.extend((text[scanned:match.start()], REDACTED))
-        scanned = match.end()
-        cut = max(cut, scanned)  # Avoid retaining the tail of a credential already definitively masked.
-    parts.append(text[scanned:cut])
-    if final and cut < len(text):
+      match = matcher.search(text, 1)
+      while match is not None and match.start() < max(cut, covered):
+        if match.start() >= covered:
+          parts.extend((text[covered:match.start()], REDACTED))  # Overlapping matches share a redaction marker.
+        covered = max(covered, match.end())
+        match = matcher.search(text, match.start() + 1)  # A later credential may start inside an earlier match.
+    parts.append(text[covered:cut])
+    if final and covered <= cut < len(text):
       parts.append(REDACTED)  # EOF cannot finish a distinctive credential prefix; release no raw prefix.
     self.__left = '0' if not final and text[cut - 1].isalnum() else ' '
     self.__tail = '' if final else text[cut:]  # At most the longest possible dangling literal prefix remains.
+    self.__masked = 0 if final else max(0, covered - cut)  # The next match can extend a previously masked region.
     return ''.join(parts)
 
 

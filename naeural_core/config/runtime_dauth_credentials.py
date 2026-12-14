@@ -162,6 +162,33 @@ class RuntimeDauthCredentials:
     self.__refresh_lock = Lock()  # A concurrent replacement must retire each preceding generation once.
     self.__retired = RetiredCredentialFingerprints()  # This is consulted only for redaction.
 
+  def __remember_retired(self, previous, current, local_updater):
+    """Keep only diagnostic fingerprints of values removed from a grant generation.
+
+    Parameters
+    ----------
+    previous : dict
+      Formerly usable credentials.
+    current : dict
+      Newly usable credentials.
+    local_updater : dict
+      Optional local updater configuration that can remain usable.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An accepted reply retires a superseded relay credential and its decoded alias.
+    """
+    retired = set(previous.values()) - set(current.values()) - set(local_updater.values())
+    if previous.get("EE_IPFS_API_KEY_BASE64") != current.get("EE_IPFS_API_KEY_BASE64"):
+      retired.add(_relay_credentials(previous)[1])  # A launcher alias may contain the decoded password.
+    retired.discard("")  # An absent relay value is not a credential.
+    if retired:
+      self.__retired.remember(retired)  # Publish fingerprints before switching active credentials.
+
   def accept(self, verified_grants):
     """Replace the node's grant snapshot after an accepted reply.
 
@@ -192,25 +219,21 @@ class RuntimeDauthCredentials:
     }
     broker = _mqtt_assignment(verified_grants)  # Validate even when no transport has been constructed yet.
     with self.__refresh_lock:
-      if broker is None:
-        if verified_grants.get("EE_SUPERVISOR") is False:
-          # An authenticated worker role clears oracle-only tunnel grants independently of MQTT validation.
-          previous, assigned = self.__latest or (self.__local, None)
-          self.__retired.remember(value for key, value in previous.items() if key.startswith(_TUNNEL_PREFIX) and value)
-          retained = {key: value for key, value in previous.items() if not key.startswith(_TUNNEL_PREFIX)}
-          if assigned is None:
-            self.__local = retained  # Preserve the original local broker fallback until the first usable reply.
-          else:
-            self.__latest = retained, assigned  # Keep the worker's existing broker assignment together.
-        return None  # The caller leaves the existing broker environment untouched and retries.
-      previous = self.__local if self.__latest is None else self.__latest[0]
+      previous, assigned = self.__latest or (self.__local, None)
       local_updater = {key: value for key, value in self.__local.items() if key == 'EE_GITVER'}
-      retired = set(previous.values()) - set(credentials.values()) - set(local_updater.values())
-      if previous.get("EE_IPFS_API_KEY_BASE64") != credentials.get("EE_IPFS_API_KEY_BASE64"):
-        retired.add(_relay_credentials(previous)[1])  # A launcher alias may contain the decoded password.
-      retired.discard("")  # An absent relay value is not a credential.
-      if retired:
-        self.__retired.remember(retired)  # Record before publishing the replacement generation.
+      if broker is None:
+        # A healthy prior broker can coexist with freshly authorized independent credentials from this reply.
+        updated = {key: value for key, value in credentials.items() if key != ENVIRONMENT.EE_MQTT
+                   and (assigned or previous.get(key) == value)}
+        if ENVIRONMENT.EE_MQTT in previous:
+          updated[ENVIRONMENT.EE_MQTT] = previous[ENVIRONMENT.EE_MQTT]  # The old broker still owns this password.
+        self.__remember_retired(previous, updated, local_updater)
+        if assigned is None:
+          self.__local = {**updated, **local_updater}  # Bootstrap cannot grant new values from a partial response.
+        else:
+          self.__latest = updated, assigned  # Omitted values include role reductions among protocol oracles.
+        return None  # The caller leaves the existing broker environment untouched and retries.
+      self.__remember_retired(previous, credentials, local_updater)
       self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
       self.__local = local_updater  # The remaining bootstrap values can be matched through fingerprints alone.
     settings = {key: value for key, value in verified_grants.items() if key not in dAuth.DAUTH_CREDENTIAL_ENV_KEYS}

@@ -8,7 +8,7 @@ from naeural_core import constants as ct
 from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, STATELESS_REPLACEMENT_START
 from naeural_core.business.deployment_lifecycle import STATELESS_ABORT_QUERY
 from naeural_core.business.deployment_evidence import (
-  WorkerRelinkVerification, coordinator_registered, verify_predecessor, verify_terminal_abort,
+  REVIEWED_TARGET_KEY, WorkerRelinkVerification, coordinator_registered, verify_predecessor, verify_terminal_abort,
 )
 
 class ConfigCommandHandlers:
@@ -82,6 +82,11 @@ class ConfigCommandHandlers:
       return
     replacement_start = operation is not None and operation.get("action") == STATELESS_REPLACEMENT_START
     abort_query = operation is not None and operation.get("action") == STATELESS_ABORT_QUERY
+    binding = operation.get("predecessor") if operation is not None else None
+    if not replacement_start and isinstance(binding, dict) and REVIEWED_TARGET_KEY in binding:
+      # Only a replacement START can use the proof. Leave other command behavior intact.
+      operation = {key: value for key, value in operation.items() if key != "predecessor"}
+      delta_config_stream[OPERATION_KEY] = operation
     if replacement_start or abort_query:
       if not validated_command or operation.get("coordinator") != sender_addr:
         self.P("Refused a stateless lifecycle command from an unauthenticated coordinator.", color="y")
@@ -327,7 +332,7 @@ class ConfigCommandHandlers:
     return    
 
   def _stateless_predecessor(self, lifecycle, incoming, name, operation, sender):
-    """Prepare immutable signed evidence and consult worker relink verification when needed.
+    """Prepare signed history and lease current authorization checks when needed.
 
     Parameters
     ----------
@@ -353,23 +358,28 @@ class ConfigCommandHandlers:
       if lifecycle.records.get(lifecycle.key(operation), {}).get("aborted"):
         return legacy, None, None, True  # A scoped STOP already fenced this operation.
     binding = operation.get("predecessor")
-    cross_key = isinstance(binding, dict) and "relink" in binding  # Includes locator-bearing retries after admission.
-    predecessor, relink = None, None
+    reviewed = isinstance(binding, dict) and REVIEWED_TARGET_KEY in binding
+    needs_verifier = isinstance(binding, dict) and "relink" in binding and not reviewed
+    predecessor, chain_check = None, None
     blockchain, network = None, None
+    if reviewed:
+      target = binding[REVIEWED_TARGET_KEY]
+      if (operation.get("attempt") != "deploy" or not isinstance(target, dict) or target.get("node_addr") != worker):
+        return legacy, None, None, True  # A versioned proof can travel only to its exact deploy receiver.
     if legacy is not None:
       blockchain = self.owner.blockchain_manager
       network = blockchain.evm_network
       canonical = blockchain.node_address_to_eth_address
       changed_key = canonical(legacy["node_addr"]).lower() != canonical(worker).lower()
-      cross_key = cross_key or changed_key
+      needs_verifier = needs_verifier or changed_key
       proof = verify_predecessor(blockchain, binding, incoming, legacy, worker) if binding is not None else None
       if proof is not None:
-        components, relink = proof
+        components, chain_check = proof
         predecessor = (legacy, components)
-      if changed_key and relink is None:
-        return legacy, None, None, True  # Early dispatches without a locator cannot bind a rekeyed legacy row.
-    if not cross_key:
-      return legacy, predecessor, None, False  # The ordinary direct start keeps its synchronous registry authorization.
+      if (changed_key or reviewed) and chain_check is None:
+        return legacy, None, None, True  # A rekeyed row needs valid reviewed or legacy locator evidence.
+    if not needs_verifier:
+      return legacy, predecessor, None, False  # Direct, clean and already-bound reviewed starts use ordinary registry auth.
 
     # Confirm the current occupant before leasing RPC work. The command handler rechecks under the same lock at admission.
     with lifecycle.lock:
@@ -381,14 +391,23 @@ class ConfigCommandHandlers:
       network = blockchain.evm_network
     if self.owner.blockchain_manager is not blockchain or blockchain.address != worker or blockchain.evm_network != network:
       return legacy, None, None, True  # The configured signing key must own this worker's lifecycle journal.
-    # Authenticated content binds even changed config fields while permitting a new transport session on resend.
-    command = {key: value for key, value in incoming.items() if key != ct.PAYLOAD_DATA.SESSION_ID}
+    # Transport session and inner command timestamps can change on each authenticated resend.
+    command = {key: value for key, value in incoming.items()
+               if key not in (ct.PAYLOAD_DATA.SESSION_ID, ct.PAYLOAD_DATA.TIME)}
+    if reviewed:
+      # Archive locators can arrive after reviewed verification has already started.
+      stable_binding = {key: value for key, value in binding.items() if key not in ("node_addr", "relink")}
+      command[OPERATION_KEY] = dict(operation, predecessor=stable_binding)
     digest = hashlib.sha256(json.dumps(command, sort_keys=True, separators=(",", ":")).encode()).digest()
     scope = (weakref.ref(lifecycle), weakref.ref(blockchain), network, worker, sender,
              lifecycle.key(legacy) if legacy else None, tuple(legacy.values()) if legacy else (), digest)
     if not hasattr(self, "_relink_verification"):
       self._relink_verification = WorkerRelinkVerification()  # The serialized command path owns this lazy state.
-    expires_at = self._relink_verification.take(scope, blockchain, self.owner.bc, sender, network, worker, relink)
+    if reviewed:
+      expires_at = self._relink_verification.take(scope, blockchain, self.owner.bc, sender, network, worker,
+                                                   relink=None, reviewed_target=chain_check)
+    else:
+      expires_at = self._relink_verification.take(scope, blockchain, self.owner.bc, sender, network, worker, chain_check)
     if expires_at is None:
       return legacy, None, None, True
     return legacy, predecessor, (expires_at, blockchain, network, worker), False

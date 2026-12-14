@@ -389,6 +389,134 @@ class HistoricalDeploymentEvidenceTest(unittest.TestCase):
       check.assert_called_once_with(self.worker, self.old_worker.eth_address.lower(), self.worker.eth_address.lower(),
                                     locator["tx_hash"], locator["publication_block"], 1001, self.job, self.owner)
 
+  def reviewed_replacement(self):
+    """Prepare a reviewed start and the corresponding current-license fixture.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple
+      Legacy row key, replacement command and mutable current license.
+
+    Examples
+    --------
+    >>> key, command, license_info = case.reviewed_replacement()  # doctest: +SKIP
+    """
+    key, incoming = self.legacy_replacement(self.old_worker.address)
+    proof = incoming[OPERATION_KEY]["predecessor"]
+    del proof["node_addr"]  # The coordinator does not nominate an old slot.
+    holder = "0x" + "23" * 20
+    proof[evidence.REVIEWED_TARGET_KEY] = {"node_addr": self.worker.address, "license_id": 83, "license_owner": holder}
+    license_info = dict(isValid=True, licenseId=83, owner=holder, nodeAddress=self.worker.eth_address)
+    self.worker.web3_get_node_info = lambda node_address, **_kwargs: license_info
+    # The new receiver is absent from the last published placement.
+    self.worker.web3_get_job_details = lambda job_id: dict(escrowOwner=self.owner, activeNodes=[self.old_worker.eth_address])
+    return key, incoming, license_info
+
+  def test_reviewed_start_uses_journal_slot_and_survives_locator_arrival_and_restart(self):
+    """Admit a reviewed start against its local slot without consulting archive history.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The authorized resend backfills the stamped row and recovers after a config write failure.
+
+    Examples
+    --------
+    >>> case.test_reviewed_start_uses_journal_slot_and_survives_locator_arrival_and_restart()  # doctest: +SKIP
+    """
+    key, incoming, current = self.reviewed_replacement()
+    proof = incoming[OPERATION_KEY]["predecessor"]
+    other_slot = self.signer("unrelated-slot").address
+    snapshot = proof["operation"]
+    snapshot["nodes"].append(other_slot)  # Identical replica components cannot identify the original slot.
+    snapshot["instances"][other_slot] = [["NATIVE_FIXTURE", "one"]]
+    self.previous.sign(snapshot, add_data=True, use_digest=True)
+    incoming["TIME"] = "2026-01-01 00:00:00.000000"
+    resent = deepcopy(incoming)
+    resent["TIME"] = "2026-01-01 00:00:10.000000"
+    resent["SESSION_ID"] = "new-transport-session"
+    # Compatibility metadata can arrive late and cannot select a different historical slot for this worker.
+    resent[OPERATION_KEY]["predecessor"].update(
+      node_addr=other_slot, relink={"tx_hash": "0x" + "00" * 32, "publication_block": 100},
+    )
+    with (patch.object(evidence, "verify_relink", side_effect=AssertionError("archive used")) as archive,
+          patch.object(self.worker, "web3_get_node_info", return_value=current) as license_read):
+      self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
+      self.join_relink_verifier()
+      with patch.object(self.manager, "_save_stream_config", side_effect=OSError("interrupted config write")):
+        with self.assertRaises(OSError):
+          self.deliver(resent, self.oracle)
+      archive.assert_not_called()
+      license_read.assert_called_once_with(node_address=self.worker.eth_address, raise_if_issue=True)
+    self.service = DeploymentLifecycle(self.path, self.worker.address)
+    self.assertEqual(self.service.records[key]["job_id"], self.job)
+    self.assertEqual(self.service.records[key]["node_addr"], self.old_worker.address)
+    self.assertFalse(self.service.records[key]["active"])
+    self.assertTrue(self.service.records[self.service.key(incoming[OPERATION_KEY])]["active"])
+    self.handler({})
+    applied = self.deliver(resent, self.oracle)[self.name]
+    self.assertEqual(applied[OPERATION_KEY]["action"], "start")
+    self.assertNotIn("predecessor", applied[OPERATION_KEY])
+
+  def test_reviewed_start_rejects_conflicting_roster_and_current_scope(self):
+    """Keep the original row active when signed occupancy or current authorization conflicts.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      A historical slot collision, a mismatched license and a changed configuration cannot share authorization.
+
+    Examples
+    --------
+    >>> case.test_reviewed_start_rejects_conflicting_roster_and_current_scope()  # doctest: +SKIP
+    """
+    key, incoming, current = self.reviewed_replacement()
+    for conflicting_node in (self.worker.address, self.old_worker.address):
+      command = deepcopy(incoming)
+      snapshot = command[OPERATION_KEY]["predecessor"]["operation"]
+      snapshot["nodes"].append(conflicting_node)  # The receiver cannot claim a different slot or an ambiguous roster.
+      snapshot["instances"][conflicting_node] = [["NATIVE_FIXTURE", "one"]]
+      self.previous.sign(snapshot, add_data=True, use_digest=True)
+      self.assertEqual(self.deliver(command, self.oracle)[self.name], {})
+    for field, value in (("job_id", self.job + 1), ("owner", "0x" + "13" * 20),
+                         ("app_id", "another-app"), ("target_revision", 9),
+                         ("instances", {self.old_worker.address: [["WRONG", "one"]]})):
+      with self.subTest(field=field):
+        command = deepcopy(incoming)
+        snapshot = command[OPERATION_KEY]["predecessor"]["operation"]
+        snapshot[field] = value
+        self.previous.sign(snapshot, add_data=True, use_digest=True)  # A genuine old signature must also match local scope.
+        self.assertEqual(self.deliver(command, self.oracle)[self.name], {})
+    command = deepcopy(incoming)
+    command[OPERATION_KEY]["predecessor"][evidence.REVIEWED_TARGET_KEY]["node_addr"] = self.old_worker.address
+    self.assertEqual(self.deliver(command, self.oracle)[self.name], {})  # A signed send to a different target is insufficient.
+    with patch.object(evidence, "RELINK_RETRY_SECONDS", 0):
+      current["licenseId"] += 1
+      self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})
+      self.join_relink_verifier()
+      current["licenseId"] -= 1
+      self.assertEqual(self.deliver(incoming, self.oracle)[self.name], {})  # Start a new RPC check after the mismatch.
+      self.join_relink_verifier()
+    changed = deepcopy(incoming)
+    changed["PLUGINS"][0]["INSTANCES"][0]["TIME"] = "configured value"
+    self.assertEqual(self.deliver(changed, self.oracle)[self.name], {})  # Nested config remains part of the proof scope.
+    self.join_relink_verifier()
+    self.assertTrue(self.service.records[key]["active"])
+    self.assertNotIn("job_id", self.service.records[key])
+    self.assertEqual(self.deliver(incoming, self.oracle)[self.name][OPERATION_KEY]["revision"], 15)
+
   def join_relink_verifier(self):
     """Wait for the test worker's single leased proof task to finish.
 

@@ -25,6 +25,8 @@ HARNESS_METHODS = (
   "get_postponed_dict",
   "_reply_unhandled_request",
   "_reject_expired_request",
+  "_is_private_inference",
+  "_should_redact_inference_exception",
   "_process_incoming_request",
   # The postponed request's record reader and runner.
   "parse_postponed_dict",

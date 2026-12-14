@@ -103,7 +103,7 @@ class FastApiWebAppPlugin(BasePlugin):
   """
 
   CONFIG = _CONFIG
-  PHISHOPS_REDACTED_EXCEPTIONS = True
+  PRIVATE_INFERENCE_REDACTED_EXCEPTIONS = True
   
   @property
   def api_title(self):
@@ -1011,6 +1011,52 @@ class FastApiWebAppPlugin(BasePlugin):
     self._client_queue.put(response)
     return
 
+  def _is_private_inference(self):
+    """Determine whether to redact inference exceptions on this instance.
+
+    The base web app uses ordinary diagnostics. Inference plugins can override
+    the hook to read their effective local configuration.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True when the instance requires private inference exceptions.
+
+    Examples
+    --------
+    >>> private = plugin._is_private_inference()  # doctest: +SKIP
+    """
+    return False
+
+  def _should_redact_inference_exception(self):
+    """Permit detailed diagnostics only when the policy explicitly allows them.
+
+    Treat a broken policy as private so its exception cannot expose details
+    from the request failure currently being handled.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True when request exception details must be redacted.
+
+    Examples
+    --------
+    >>> redact = plugin._should_redact_inference_exception()  # doctest: +SKIP
+    """
+    try:
+      # Use identity so a malformed value cannot opt out via truthiness.
+      return self._is_private_inference() is not False
+    except Exception:
+      return True
+
   def _process_postponed_request(self, request):
     """
     Run the solver of one postponed request, on the plugin thread, and queue its answer or keep it postponed.
@@ -1029,8 +1075,8 @@ class FastApiWebAppPlugin(BasePlugin):
     Notes
     -----
     A solver that raises is answered with an error (status 500). Ordinary instances retain the established red
-    diagnostic line with endpoint, solver, keyword-argument names and traceback. The private PhishOps draft
-    instance emits only bounded endpoint, solver and exception-type metadata. Neither path logs argument values.
+    diagnostic line with endpoint, solver, keyword-argument names and traceback. Private instances log a fixed
+    message and return a fixed error.
 
     Examples
     --------
@@ -1050,11 +1096,10 @@ class FastApiWebAppPlugin(BasePlugin):
       if isinstance(profile, dict):
         self._profile_slice_end(profile)
     except Exception as exc:
-      if getattr(self, 'get_instance_id', lambda: None)() == 'phishops-email-drafts':
-        error_log = (
-          f'Exception occurred while processing postponed request for {endpoint_name} '
-          f'with method {method.__name__}. Exception: {type(exc).__name__}'
-        )
+      if self._should_redact_inference_exception():
+        # A solver can raise with private data in its error text or exception type.
+        self.P('Exception occurred while processing a postponed private inference request.', color='r')
+        error = 'Internal server error.'
       else:
         # Preserve the established diagnostic detail for every other web app.
         error_log = (
@@ -1062,9 +1107,10 @@ class FastApiWebAppPlugin(BasePlugin):
           f'with method {method.__name__} and args:\n{list(kwargs)}\n'
           f'Exception:\n{self.get_exception()}'
         )
-      self.P(error_log, color='r')
+        self.P(error_log, color='r')
+        error = str(exc)
       value = {
-        'error': str(exc),
+        'error': error,
         'status_code': 500,
         'logged': True,
       }
@@ -1115,8 +1161,7 @@ class FastApiWebAppPlugin(BasePlugin):
     -----
     An endpoint that raises, or one that is not registered, is answered with an error (status 500, 404 for an
     unknown endpoint). Ordinary instances retain the established red diagnostic line with endpoint, argument
-    names and traceback. The private PhishOps draft instance emits only bounded method and exception-type
-    metadata. Neither path logs argument values.
+    names and traceback. Private instances log a fixed message and return a fixed error.
 
     Examples
     --------
@@ -1165,11 +1210,11 @@ class FastApiWebAppPlugin(BasePlugin):
       if isinstance(profile, dict):
         self._profile_slice_end(profile)
     except Exception as exc:
-      if getattr(self, 'get_instance_id', lambda: None)() == 'phishops-email-drafts':
-        error_log = (
-          f'Exception occurred while processing request {method}. '
-          f'Exception: {type(exc).__name__}'
-        )
+      if self._should_redact_inference_exception():
+        self.P('Exception occurred while processing a private inference request.', color='r')
+        # Only a missing registered route is a private 404.
+        status_code = 404 if endpoint is None else 500
+        error = 'Not found.' if endpoint is None else 'Internal server error.'
       else:
         # Preserve the established diagnostic detail for every other web app.
         names = ([] if endpoint is None else list(inspect.signature(endpoint).parameters)[:len(args)]) + list(kwargs)
@@ -1179,12 +1224,12 @@ class FastApiWebAppPlugin(BasePlugin):
             method, names, self.get_exception()
           )
         )
-      self.P(error_log, color='r')
-      status_code = 500
-      if isinstance(exc, ValueError) and "not found" in str(exc):
-        status_code = 404
+        self.P(error_log, color='r')
+        # Preserve the established status mapping and response text for ordinary web apps.
+        status_code = 404 if isinstance(exc, ValueError) and "not found" in str(exc) else 500
+        error = str(exc)
       value = {
-        'error': str(exc),
+        'error': error,
         'status_code': status_code,
         'logged': True,
       }

@@ -13,6 +13,8 @@ HARNESS_METHODS = (
   "get_request_client_ip",
   "get_postponed_dict",
   "parse_postponed_dict",
+  "_is_private_inference",
+  "_should_redact_inference_exception",
   "_process_incoming_request",
   "_process_postponed_request",
 )

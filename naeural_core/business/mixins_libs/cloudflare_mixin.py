@@ -1,3 +1,7 @@
+import os
+
+from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials
 from naeural_core.business.mixins_base.tunnel_engine_mixin import _TunnelEngineMixin
 
 
@@ -55,14 +59,38 @@ class _CloudflareMixinPlugin(_TunnelEngineMixin):
   """RETRIEVE CLOUDFLARE SPECIFIC CONFIGURATION_PARAMETERS"""
   if True:
     def get_cloudflare_token(self):
-      """
-      Retrieve the Cloudflare token from the configuration parameters.
-      If not set, it returns None.
+      """Resolve the Cloudflare token for this particular connector.
+
+      Each stock admin instance may resolve only its own credential reference.
+      A normal literal token supplied by an operator remains a plugin setting.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      str or None
+        Token for the managed launch, if configured or currently granted.
+
+      Examples
+      --------
+      >>> plugin.get_cloudflare_token()  # doctest: +SKIP
       """
       # Here .get is used because init_endpoints goes through every method to find all
       # endpoints. Because this method is used by the property method app_url_cloudflare it was
       # called during the search
-      return self.get_tunnel_engine_parameters().get("CLOUDFLARE_TOKEN")
+      token = self.get_tunnel_engine_parameters().get("CLOUDFLARE_TOKEN")
+      if not isinstance(token, str) or not token.startswith("$EE_CLOUDFLARE_TOKEN_"):
+        return token  # Keep explicit tunnel configuration available to its original consumer.
+      signature = getattr(self, '_signature', None)
+      allowed_key = getattr(ct, 'DAUTH_CLOUDFLARE_KEYS', {}).get(signature)
+      if (allowed_key is None or token != "$" + allowed_key
+          or getattr(self, '_stream_id', None) != ct.CONST_ADMIN_PIPELINE_NAME
+          or getattr(self, 'cfg_instance_id', None) != f"{signature}_INST"):
+        return None  # A configuration reference by itself does not authorize receipt of the token.
+      credentials = get_dauth_credentials(getattr(self, 'global_shmem', None))
+      return credentials.get(allowed_key) if credentials is not None else os.getenv(allowed_key)
     
     def get_cloudflare_protocol(self):
       """

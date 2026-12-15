@@ -19,6 +19,8 @@ warnings.filterwarnings("ignore")
 from naeural_core import constants as ct
 from naeural_core.main.orchestrator import Orchestrator
 from naeural_core import Logger
+from naeural_core.config.runtime_dauth_credentials import RuntimeDauthCredentials
+from naeural_core.utils.process_credentials import redact_command
 
 from naeural_core.main.ver import __VER__
 
@@ -577,6 +579,9 @@ def main(additional_packages: list = None):
   is_docker = str(os.environ.get('AINODE_DOCKER')).lower() in ["yes", "true"]
   if not is_docker:
     load_dotenv()
+
+  # Enable private provisioning only with Edge's matching issuer and tunnel integrations.
+  dauth_credentials = RuntimeDauthCredentials() if hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS') else None
       
   config_file = get_config(config_fn=CONFIG_FILE)
   hostname = running_with_hostname(config_file)
@@ -595,7 +600,8 @@ def main(additional_packages: list = None):
     app_folder=app_folder,
     config_file=config_file,
     max_lines=1000, 
-    TF_KERAS=False
+    TF_KERAS=False,
+    deferred_env_keys=ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS if dauth_credentials is not None else (),
   )
   
   if l.no_folders_no_save:
@@ -618,7 +624,10 @@ def main(additional_packages: list = None):
     l.P("ERROR: config_startup.txt is not a valid json file", color='r', boxed=True)
     sys.exit(ct.CODE_CONFIG_ERROR)
   else:
-    l.P("Running with config:\n{}".format(json.dumps(l.config_data, indent=4)), color='n')
+    # The startup dump must also mask aliases of any locally provisioned credential.
+    known_values = dauth_credentials.redaction_values() if dauth_credentials is not None else ()
+    config_text = redact_command(json.dumps(l.config_data, indent=4), os.environ, extra_values=known_values)
+    l.P("Running with config:\n{}".format(config_text), color='n')
 
   packs = l.get_packages(as_text=True, indent=4, mandatory=MANDATORY_PACKAGES)
   l.P("Current build installed packages:\n{}".format(packs))
@@ -638,7 +647,8 @@ def main(additional_packages: list = None):
     lock = l.lock_process(config_box_id)
 
     l.P("Starting Execution Engine Main Loop...\n\n\n.", color=ct.COLORS.MAIN)
-    eng = Orchestrator(log=l)
+    credential_runtime = {} if dauth_credentials is None else {'dauth_credentials': dauth_credentials}
+    eng = Orchestrator(log=l, **credential_runtime)
     # From here a SIGTERM calls eng.request_stop(), which the main loop turns into an orderly SHUTDOWN,
     # instead of raising KeyboardInterrupt.
     running['eng'] = eng

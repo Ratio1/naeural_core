@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 import sys
+from codecs import getincrementaldecoder
+from hashlib import blake2b
 
 
 CREDENTIAL_ENV_NAMES = frozenset({
@@ -38,6 +40,8 @@ REDACTED = "[REDACTED]"
 _KEYWORDS = ("TOKEN", "SECRET", "KEY", "PASS")
 # One to three characters often occur incidentally in executable paths, home directories and other settings.
 _SHORT_CREDENTIAL_LENGTH = 3
+_RETIRED_ANCHOR_LENGTH = _SHORT_CREDENTIAL_LENGTH + 1
+_OUTPUT_PREFIX_REDACTION_LENGTH = _SHORT_CREDENTIAL_LENGTH + 1
 # At most one diagnostic per essential path and outcome is needed in each node process.
 _PATH_NOTICES = set()
 # Option suffixes cover application-specific prefixes while leaving options such as --token-file visible.
@@ -53,6 +57,245 @@ _CREDENTIAL_ARGUMENT = re.compile(
   r"|(?<![\w-])(?P<name>[a-z_][a-z0-9_]*)=(?P<assigned>" + _SHELL_WORD + r")",
   re.IGNORECASE,
 )
+
+
+def _diagnostic_fold(text):
+  """Fold case for diagnostic matching while preserving character positions.
+
+  Parameters
+  ----------
+  text : str
+    Credential or diagnostic text.
+
+  Returns
+  -------
+  str
+    Single-character folds for the case-insensitive literal matcher.
+
+  Examples
+  --------
+  >>> _diagnostic_fold('Maße İı')
+  'maße ii'
+  """
+  if text.isascii():
+    return text.lower()  # Avoid the per-character loop for typical credentials and output.
+  folded = []
+  for char in text:
+    simple = 'i' if char in 'İı' else char.casefold()  # The diagnostic regex also equates these dotted I variants.
+    folded.append(simple if len(simple) == 1 else char.lower())  # Skip expansions such as ß to ss.
+  return ''.join(folded)
+
+
+def _fingerprint_index(index, credentials, key):
+  """Add literal digests to an independent fingerprint index.
+
+  Parameters
+  ----------
+  index : tuple
+    Short groups, long anchor groups and shortest long length.
+  credentials : iterable of str
+    Values already normalized for this index.
+  key : bytes
+    Private process-local fingerprint key.
+
+  Returns
+  -------
+  tuple
+    New index usable by concurrent readers.
+
+  Examples
+  --------
+  >>> _fingerprint_index(({}, {}, 0), (), b'example')
+  ({}, {}, 0)
+  """
+  previous_short, previous_anchors, shortest = index
+  short, anchors = previous_short.copy(), previous_anchors.copy()
+  for value in credentials:
+    size = len(value)
+    fingerprint = blake2b(value.encode('utf-8', 'surrogatepass'), key=key, digest_size=16).digest()
+    if size <= _SHORT_CREDENTIAL_LENGTH:
+      short[size] = short.get(size, frozenset()) | {fingerprint}
+    else:
+      # Use a cheap salted anchor before trying the digest of a longer literal.
+      anchor = hash((key, value[:_RETIRED_ANCHOR_LENGTH]))
+      lengths = anchors.get(anchor, {}).copy()
+      lengths[size] = lengths.get(size, frozenset()) | {fingerprint}
+      anchors[anchor] = lengths
+      shortest = min(shortest or size, size)
+  return short, anchors, shortest
+
+
+class RetiredCredentialFingerprints:
+  """Recognize old credential aliases without storing the retired plaintext.
+
+  A per-process key keeps the fingerprints private to this in-memory redactor.
+  Length groups skip values too short to contain a credential and let a repeat
+  grant reuse its previous fingerprint. Nothing here resolves a credential.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  RetiredCredentialFingerprints
+    Process-local redaction matcher.
+
+  Examples
+  --------
+  >>> fingerprints = RetiredCredentialFingerprints()
+  >>> fingerprints.remember({'retired-token'})
+  >>> fingerprints.matches('prefix-retired-token')
+  {'retired-token'}
+  """
+
+  def __init__(self):
+    self.__key = os.urandom(32)  # Make short retired values harder to infer from a digest alone.
+    empty = ({}, {}, 0)
+    self.__indexes = (empty, empty, {})  # Publish literal, diagnostic and prefix indexes together.
+
+  def remember(self, credentials):
+    """Record fingerprints of credentials that the caller has retired.
+
+    Parameters
+    ----------
+    credentials : iterable of str
+      Nonempty, previously active values. The caller serializes updates.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> RetiredCredentialFingerprints().remember({'retired-token'})
+    """
+    values = {value for value in credentials if value}
+    folded = {_diagnostic_fold(value) for value in values}
+    exact, diagnostic, previous_prefixes = self.__indexes
+    prefixes = {anchor: groups.copy() for anchor, groups in previous_prefixes.items()}
+    for value in folded:
+      short = len(value) <= _SHORT_CREDENTIAL_LENGTH
+      # Remember partial matches without retaining characters. A complete short value also needs a right boundary.
+      for size in range(1, len(value) + int(short)):
+        fingerprint = hash((self.__key, value[:size]))
+        # A salted final-character anchor avoids testing every prefix length on each drain.
+        anchor = hash((self.__key, value[size - 1]))
+        groups = prefixes.setdefault(anchor, {})
+        key = (size, short)  # Short values must start at a non-alphanumeric boundary.
+        groups[key] = groups.get(key, frozenset()) | {fingerprint}
+    self.__indexes = (_fingerprint_index(exact, values, self.__key),
+                      _fingerprint_index(diagnostic, folded, self.__key), prefixes)
+
+  def matches(self, text, ignore_case=False):
+    """Find retired literals already present in the input being filtered.
+
+    Parameters
+    ----------
+    text : str
+      Environment value or command text, read only for the current match.
+    ignore_case : bool, optional
+      Use diagnostic matching when True, or literal environment matching by default.
+
+    Returns
+    -------
+    set of str
+      Recognized slices of the supplied text.
+
+    Examples
+    --------
+    >>> RetiredCredentialFingerprints().matches('ordinary')
+    set()
+    """
+    matches = set()
+    short, anchors, shortest = self.__indexes[int(ignore_case)]
+    normalized = _diagnostic_fold(text) if ignore_case else text
+    text_length = len(text)
+    for size, fingerprints in short.items():
+      for start in range(text_length - size + 1):
+        end = start + size
+        if (start > 0 and text[start - 1].isalnum()) or (end < text_length and text[end].isalnum()):
+          continue  # Match the existing short-secret boundary rule before doing any hashing.
+        candidate = normalized[start:end]
+        fingerprint = blake2b(candidate.encode('utf-8', 'surrogatepass'), key=self.__key, digest_size=16).digest()
+        if fingerprint in fingerprints:
+          matches.add(text[start:end])  # Only slices supplied by this redaction caller leave the matcher.
+    if anchors:
+      for start in range(text_length - shortest + 1):
+        anchor = hash((self.__key, normalized[start:start + _RETIRED_ANCHOR_LENGTH]))
+        lengths = anchors.get(anchor)
+        if lengths is None:
+          continue  # Ordinary text gets one lightweight anchor lookup per possible position.
+        for size, fingerprints in lengths.items():
+          end = start + size
+          if end > text_length:
+            continue
+          candidate = normalized[start:end]
+          fingerprint = blake2b(candidate.encode('utf-8', 'surrogatepass'), key=self.__key, digest_size=16).digest()
+          if fingerprint in fingerprints:
+            matches.add(text[start:end])  # Confirm the complete literal after an anchor match.
+    return matches
+
+  def pending_suffix(self, text, folded):
+    """Find the longest suffix that might continue into a retired literal.
+
+    Parameters
+    ----------
+    text : str
+      Current stream text, starting with one character of boundary context.
+    folded : str
+      Case-normalized copy of the same text.
+
+    Returns
+    -------
+    int
+      Number of characters the next drain must see again.
+
+    Examples
+    --------
+    >>> RetiredCredentialFingerprints().pending_suffix(' word', ' word')
+    0
+    """
+    longest = 0
+    anchor = hash((self.__key, folded[-1]))
+    for (size, short), fingerprints in self.__indexes[2].get(anchor, {}).items():
+      if size <= longest or size >= len(text) or (short and text[-size - 1].isalnum()):
+        continue  # Ignore shorter candidates and a short literal inside an ordinary word.
+      if hash((self.__key, folded[-size:])) in fingerprints:
+        longest = size
+    return longest
+
+
+def _credential_literals(values, texts, ignore_case=False):
+  """Collect active values and identify retired values in the current inputs.
+
+  Parameters
+  ----------
+  values : iterable
+    Configured literals and optional process-local retired credential matchers.
+  texts : iterable
+    Environment or command values subject to matching.
+  ignore_case : bool, optional
+    Include diagnostic case variants of retired values when True.
+
+  Returns
+  -------
+  set of str
+    Literals needed by this redaction call.
+
+  Examples
+  --------
+  >>> _credential_literals(('active',), ('example',))
+  {'active'}
+  """
+  values = tuple(values)  # Accept one-shot iterators as well as collections.
+  literals = {value for value in values if isinstance(value, str) and value}
+  histories = [value for value in values if isinstance(value, RetiredCredentialFingerprints)]
+  if histories:
+    for text in texts:
+      for history in histories:
+        literals.update(history.matches(str(text), ignore_case=ignore_case))  # Use only caller-supplied slices.
+  return literals
 
 
 def credential_env_names(environment):
@@ -178,6 +421,31 @@ def _environment_contains_credential(value, secret):
   return re.search(r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])", value) is not None
 
 
+def remove_credential_aliases(environment, credentials):
+  """Remove copies of a known node credential from an app's environment.
+
+  Keep the app's own variables, including credentials scoped to that app.
+
+  Parameters
+  ----------
+  environment : dict
+    Environment selected for the app.
+  credentials : iterable
+    Nonempty active credential literals and retired credential matchers.
+
+  Returns
+  -------
+  dict
+    Environment with values that contain a known node credential removed.
+
+  Examples
+  --------
+  >>> remove_credential_aliases({'ALIAS': 'prefix-example', 'MODE': 'local'}, ('example',))
+  {'MODE': 'local'}
+  """
+  return _filter_environment(environment, (), credentials)  # Preserve separately scoped app credentials by name.
+
+
 def _system_child_path(name):
   """Obtain an essential path independently of the environment being filtered.
 
@@ -235,8 +503,8 @@ def child_environment(environment, extra_values=()):
   ----------
   environment : collections.abc.Mapping of str to str
     Parent environment.
-  extra_values : iterable of str, optional
-    Scoped credentials that must also be kept out of the inherited variables.
+  extra_values : iterable, optional
+    Scoped live credential literals and retired credential matchers.
 
   Returns
   -------
@@ -260,13 +528,37 @@ def child_environment(environment, extra_values=()):
   """
   # Identify all named credentials once so ordinary keys need only a literal value check.
   names = configured_credential_env_names(environment)
-  # Use configured credential literals, including individual inference tokens.
-  values = configured_credential_values(environment)
-  # The explicitly scoped tunnel secret may occur under an otherwise ordinary name.
-  values.update(value for value in extra_values if isinstance(value, str) and value)
+  # Include configured literals such as individual inference tokens and scoped tunnel credentials.
+  return _filter_environment(environment, names, (*configured_credential_values(environment), *extra_values))
+
+
+def _filter_environment(environment, names, credentials):
+  """Select child environment values and restore independently safe essential paths.
+
+  Parameters
+  ----------
+  environment : dict
+    Candidate environment mapping.
+  names : iterable of str
+    Credential variable names to omit, independently of their current values.
+  credentials : iterable
+    Active credential literals and retired credential matchers.
+
+  Returns
+  -------
+  dict
+    Filtered environment that preserves independently safe PATH and HOME values.
+
+  Examples
+  --------
+  >>> _filter_environment({'MODE': 'local', 'ALIAS': 'hidden-token'}, (), ('hidden-token',))
+  {'MODE': 'local'}
+  """
+  credentials = tuple(credentials)  # Reuse the same redaction inputs for essential-path checks.
+  values = _credential_literals(credentials, environment.values())
   # Both inherited and scoped credentials receive the same copy and component checks.
   child = {name: value for name, value in environment.items()
-           if name not in names and not any(_environment_contains_credential(value, secret) for secret in values)}
+           if name not in names and not any(_environment_contains_credential(str(value), secret) for secret in values)}
   # Only recover a present essential setting that was actually filtered.
   for name in ("PATH", "HOME"):
     if name not in environment or name in child:
@@ -276,9 +568,12 @@ def child_environment(environment, extra_values=()):
            for secret in values):
       replacement = _system_child_path(name)
       # An independent default can contain a public short component, but never export an exact or longer credential.
-      if replacement and replacement not in values and not any(
-          secret in replacement for secret in values if len(secret) > _SHORT_CREDENTIAL_LENGTH):
-        child[name] = replacement
+      if replacement:
+        replacement_secrets = _credential_literals(credentials, (replacement,))
+        if replacement not in replacement_secrets and not any(
+          secret in replacement for secret in replacement_secrets if len(secret) > _SHORT_CREDENTIAL_LENGTH
+        ):
+          child[name] = replacement
     # Report only the affected setting and outcome, once each, including unsupported platform/account lookups.
     outcome = "rebuilt from system settings" if name in child else "omitted"
     if (name, outcome) not in _PATH_NOTICES:
@@ -297,8 +592,8 @@ def redact_environment_value(value, credentials, name=None):
   ----------
   value : str
     String about to be written in a diagnostic environment snapshot.
-  credentials : iterable of str
-    Known parent and application credentials, including values sharing a name.
+  credentials : iterable
+    Known parent and application credential literals and retired credential matchers.
   name : str, optional
     Setting name used to verify a public system path before writing it.
 
@@ -313,8 +608,8 @@ def redact_environment_value(value, credentials, name=None):
   'ordinary'
   """
   # Keep the existing diagnostic treatment of longer literals, including case variants.
-  literals = {secret for secret in credentials if isinstance(secret, str) and secret and (
-    len(secret) > _SHORT_CREDENTIAL_LENGTH or _environment_contains_credential(value, secret)
+  literals = {secret for secret in _credential_literals(credentials, (value,), ignore_case=True) if (
+    len(secret) > _SHORT_CREDENTIAL_LENGTH or _literal_matcher((secret,)).search(value)
   )}
   # A snapshot can supply dotenv to the app. Preserve a verified system path containing a public short component.
   if (name in ("PATH", "HOME") and any(len(secret) <= _SHORT_CREDENTIAL_LENGTH for secret in literals)
@@ -323,6 +618,176 @@ def redact_environment_value(value, credentials, name=None):
     literals = {secret for secret in literals if secret == value or len(secret) > _SHORT_CREDENTIAL_LENGTH}
   # The diagnostic still masks credential assignments, command options and URL user information.
   return redact_command(value, {}, extra_values=literals)
+
+
+def _literal_matcher(literals):
+  """Compile credential literals using the diagnostic boundary rule.
+
+  Parameters
+  ----------
+  literals : iterable of str
+    Nonempty credential strings.
+
+  Returns
+  -------
+  re.Pattern or None
+    Pattern matching longer values first and requiring boundaries on short values.
+
+  Examples
+  --------
+  >>> bool(_literal_matcher({'canary'}).search('prefix-canary'))
+  True
+  """
+  patterns = [re.escape(secret) if len(secret) > _SHORT_CREDENTIAL_LENGTH
+              else r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])"
+              for secret in sorted(literals, key=len, reverse=True)]
+  return re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
+
+
+def redact_credential_output(value, credentials):
+  """Mask known credentials in text read from a component's output stream.
+
+  Parameters
+  ----------
+  value : str
+    Output from one read of the stream.
+  credentials : iterable
+    Known live credentials and retired credential matchers.
+
+  Returns
+  -------
+  str
+    Original text with recognizable credential values masked.
+
+  Examples
+  --------
+  >>> redact_credential_output('lookup: private-value', ('private-value',))
+  'lookup: [REDACTED]'
+  """
+  matcher = _literal_matcher(_credential_literals(credentials, (value,), ignore_case=True))
+  return matcher.sub(REDACTED, value) if matcher is not None else value
+
+
+class _CredentialOutputStream:
+  """Keep the undecided suffix and UTF-8 decoder for a single child pipe.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _CredentialOutputStream
+    State for one stdout or stderr reader.
+
+  Examples
+  --------
+  >>> stream = _CredentialOutputStream()
+  >>> stream.redact(b'working\n', ())
+  'working\n'
+  """
+
+  def __init__(self):
+    self.__decode = getincrementaldecoder('utf-8')(errors='replace')  # A UTF-8 character may straddle drain calls.
+    self.__tail = ''  # Only an undecided suffix can remain after a drain.
+    self.__masked = 0  # Leading characters of that suffix already covered by an emitted marker.
+    self.__left = ' '  # One synthetic alphanumeric or non-alphanumeric boundary for short literals.
+
+  def redact(self, chunk, credentials, final=False):
+    """Return text safe to forward now, with a final drain at EOF or shutdown.
+
+    Parameters
+    ----------
+    chunk : bytes or str
+      Newly drained output, with original bytes when a pipe supports them.
+    credentials : iterable
+      Current literal values and retired fingerprint matchers.
+    final : bool, optional
+      Resolve any remaining ambiguity at the end of the stream.
+
+    Returns
+    -------
+    str
+      Ready-to-forward output with recognizable credentials masked.
+
+    Examples
+    --------
+    >>> stream = _CredentialOutputStream()
+    >>> stream.redact(b'status: priva', ('private',))
+    'status: '
+    >>> stream.redact(b'te\n', ('private',), final=True)
+    '[REDACTED]\n'
+    """
+    decoded = chunk if isinstance(chunk, str) else self.__decode.decode(chunk, final=final)
+    if not decoded and not final:
+      return ''  # A silent poll cannot establish a right boundary or complete a pending prefix.
+    text = self.__left + self.__tail + decoded
+    credentials = tuple(credentials)  # Scope live values to this drain; the stream retains no old credentials.
+    pending = 0
+    folded = _diagnostic_fold(text)
+    for secret in credentials:
+      if isinstance(secret, RetiredCredentialFingerprints):
+        pending = max(pending, secret.pending_suffix(text, folded))
+      elif isinstance(secret, str) and secret:
+        short = len(secret) <= _SHORT_CREDENTIAL_LENGTH
+        end = min(len(text) - 1, len(secret) if short else len(secret) - 1)
+        literal = _diagnostic_fold(secret)
+        if folded[-1] in literal[:end]:
+          for size in range(end, pending, -1):
+            if folded.endswith(literal[:size]) and (not short or not text[-size - 1].isalnum()):
+              pending = size  # Withhold only suffixes that can still begin a credential.
+              break
+    if final and pending < _OUTPUT_PREFIX_REDACTION_LENGTH:
+      pending = 0  # Keep ordinary truncated output when it only shares a few ambiguous characters.
+    cut = len(text) - pending
+    matcher = _literal_matcher(_credential_literals(credentials, (text,), ignore_case=True))
+    parts, covered = [], 1 + self.__masked  # The first character supplies lookbehind and never reaches the output.
+    if matcher is not None:
+      match = matcher.search(text, 1)
+      while match is not None and match.start() < max(cut, covered):
+        if match.start() >= covered:
+          parts.extend((text[covered:match.start()], REDACTED))  # Overlapping matches share a redaction marker.
+        covered = max(covered, match.end())
+        match = matcher.search(text, match.start() + 1)  # A later credential may start inside an earlier match.
+    parts.append(text[covered:cut])
+    if final and covered <= cut < len(text):
+      parts.append(REDACTED)  # EOF cannot finish a distinctive credential prefix; release no raw prefix.
+    self.__left = '0' if not final and text[cut - 1].isalnum() else ' '
+    self.__tail = '' if final else text[cut:]  # At most the longest possible dangling literal prefix remains.
+    self.__masked = 0 if final else max(0, covered - cut)  # The next match can extend a previously masked region.
+    return ''.join(parts)
+
+
+def read_credential_output(reader, credentials, final=False):
+  """Drain and redact a child's stdout or stderr before forwarding it.
+
+  Parameters
+  ----------
+  reader : LogReader
+    Reader dedicated to a single pipe and child lifetime.
+  credentials : iterable
+    Current literals and retired fingerprint matchers.
+  final : bool, optional
+    Flush retained output once the caller finishes with this reader.
+
+  Returns
+  -------
+  str
+    Safe output available for this drain.
+
+  Examples
+  --------
+  >>> read_credential_output(reader, ())  # doctest: +SKIP
+  'ready\n'
+  """
+  final = final or getattr(reader, 'exited', False) is True  # If EOF was observed, the producer has finished appending.
+  stream = reader.__dict__.get('_credential_output_stream')
+  if stream is None:
+    if not credentials:
+      return reader.get_next_characters()  # Standalone plugins retain their original reader behavior.
+    stream = reader._credential_output_stream = _CredentialOutputStream()
+  chunk = reader.get_next_characters(decode=None)  # Keep separate byte-to-text state on each private pipe.
+  return stream.redact(chunk, credentials, final=final)
 
 
 def redact_command(command, environment, extra_values=()):
@@ -336,8 +801,8 @@ def redact_command(command, environment, extra_values=()):
     Text to redact or the command's individual arguments.
   environment : collections.abc.Mapping
     Credential values that may appear outside a named command option.
-  extra_values : iterable of str, optional
-    Scoped values from configuration that need the same redaction.
+  extra_values : iterable, optional
+    Scoped live literals and retired credential matchers that need the same redaction.
 
   Returns
   -------
@@ -356,16 +821,13 @@ def redact_command(command, environment, extra_values=()):
   value if it contains a complete known credential.
   """
   # Match longer complete values first to avoid disclosing the remainder of overlapping credentials.
-  secrets = {value for value in extra_values if isinstance(value, str)}
+  texts = (command,) if isinstance(command, str) else tuple(command)
+  secrets = _credential_literals(extra_values, texts, ignore_case=True)
   # Include credentials declared by name in the calling process or app environment.
   secrets.update(configured_credential_values(environment))
-  # Ignore empty and non-string values which cannot appear verbatim in command text.
-  literals = sorted((secret for secret in secrets if isinstance(secret, str) and secret), key=len, reverse=True)
   # A short credential must be a complete component so ordinary command words remain visible.
-  patterns = [re.escape(secret) if len(secret) > _SHORT_CREDENTIAL_LENGTH
-              else r"(?<![^\W_])" + re.escape(secret) + r"(?![^\W_])" for secret in literals]
   # Use the same literal matching for assignments and for independent command arguments.
-  literal_matcher = re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
+  literal_matcher = _literal_matcher(secrets)
   # Replace literals and structured arguments in one pass so placeholders are not processed again.
   matcher = re.compile(_CREDENTIAL_ARGUMENT.pattern + (r"|(?P<literal>" + literal_matcher.pattern + ")"
                                                        if literal_matcher else ""), re.IGNORECASE)
@@ -414,7 +876,7 @@ def redact_command(command, environment, extra_values=()):
     return matcher.sub(replace, command)
   # An argv element can itself contain whitespace. Mask the whole next element of a credential flag.
   output, redact_next = [], False
-  for arg in command:
+  for arg in texts:
     # Keep inline option values separate so an argument containing spaces is never partially exposed.
     flag, separator, _ = arg.partition("=")
     if redact_next:

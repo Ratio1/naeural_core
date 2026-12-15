@@ -1,9 +1,11 @@
 """Start-up dAuth: rounds of requests until dAuth answers, gives up, the time limit passes or a stop is asked."""
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from naeural_core import constants as ct
+from naeural_core import Logger, constants as ct
+from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, node_mqtt_parameters
 from naeural_core.main import orchestrator as orchestrator_module
 from naeural_core.main.orchestrator import Orchestrator
 
@@ -15,6 +17,7 @@ class _Dauth:
     self.answers = list(answers)
     self.on_call = on_call
     self.max_tries = []
+    self.environment_exports = []
     self.eth_address = "0xnode"
     # What the blockchain manager says after a request when the answer did not report the node key as revoked.
     self.dauth_revoked_by = None
@@ -25,6 +28,7 @@ class _Dauth:
 
   def dauth_autocomplete(self, max_tries, **kwargs):  # pylint: disable=unused-argument
     self.max_tries.append(max_tries)
+    self.environment_exports.append(kwargs.get('add_env'))
     if self.on_call is not None:
       self.on_call()
     return self.answers.pop(0)
@@ -32,11 +36,13 @@ class _Dauth:
 
 class TestStartupDauth(unittest.TestCase):
 
-  def _run(self, answers, on_call=None, stop_before=False):
+  def _run(self, answers, on_call=None, stop_before=False, holder=None):
     eng = Orchestrator.__new__(Orchestrator)  # the method needs only the fields set here
     eng.config_data = {ct.CONFIG_STARTUP_v2.K_EE_ID: "node-1"}
     eng._Orchestrator__evm_network = "mainnet"
     eng._return_code = ct.CODE_SHUTDOWN if stop_before else None
+    if holder is not None:
+      eng._app_shmem = {DAUTH_CREDENTIALS_KEY: holder}  # The entry point attaches the holder before requesting dAuth.
     eng._blockchain_manager = _Dauth(answers, on_call=(lambda: on_call(eng)) if on_call else None)
     lines, reloads = [], []
     eng.P = lambda msg, **kwargs: lines.append(msg)
@@ -104,6 +110,91 @@ class TestStartupDauth(unittest.TestCase):
     self.assertEqual(rotate.call_count, 1)
     self.assertEqual(max_tries, [5, 2])
     self.assertEqual((warned, reloads), (False, 1))
+
+  def test_broker_grants_follow_an_accepted_identity_through_startup(self):
+    """Keep credentials after a transient fault, and clear them on verified revocation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The fixture simulates a failed request immediately after a verified revocation.
+    """
+    with mock.patch.dict("os.environ", {}, clear=True):
+      holder = RuntimeDauthCredentials()
+      initial = {"EE_MQTT": "synthetic-old", "EE_MQTT_HOST": "broker", "EE_MQTT_PORT": 8883, "EE_MQTT_USER": "client"}
+      holder.accept(initial)
+      rounds = []
+      def revoke_only_on_first_call(eng):
+        eng._blockchain_manager.dauth_revoked_by = "0xoracle" if not rounds else None
+        rounds.append(1)  # Simulate the blockchain engine clearing the verdict for a separate attempt.
+      with mock.patch.object(orchestrator_module, "node_keeps_authorized_addrs", return_value=False):
+        self._run([None], holder=holder)
+      self.assertEqual(holder.get("EE_MQTT"), "synthetic-old")
+      with mock.patch.object(Orchestrator, "_rotate_revoked_node_key") as rotate:
+        max_tries, warned, reloads = self._run([initial, None], holder=holder, on_call=revoke_only_on_first_call)
+      rotate.assert_called_once()
+      self.assertEqual((max_tries, warned, reloads), ([5, 2], True, 0))
+      self.assertIsNone(holder.get("EE_MQTT"))
+
+  def test_incomplete_assignment_leaves_broker_usable_until_signed_default_port_refresh(self):
+    """Reject malformed signed assignments before applying the next verified profile.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A local fixture checks the startup retry, stock config references and worker demotion.
+    """
+    tunnel_key = 'EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER'
+    original = {'EE_MQTT_HOST': 'original-broker', 'EE_MQTT_PORT': '9883', 'EE_MQTT_USER': 'original-worker',
+                'EE_MQTT_CERT': 'original-ca.pem', 'EE_SUPERVISOR': 'true'}
+    assigned = {'EE_MQTT_HOST': 'assigned-broker', 'EE_MQTT_USER': 'assigned-worker', 'EE_MQTT': 'assigned-password',
+                'EE_MQTT_HOSTS': ['assigned-broker', 'backup-broker'], 'EE_MQTT_CERT': '', 'EE_SUPERVISOR': False,
+                'EE_TEST_OPERATING_SETTING': {'enabled': True}}
+    incomplete = {**assigned, 'EE_MQTT_HOST': None, 'EE_MQTT_CERT': 'incoming-ca.pem'}
+    invalid_port = {**assigned, 'EE_MQTT_PORT': 'not-a-port'}
+    with mock.patch.dict(os.environ, original, clear=True):
+      holder = RuntimeDauthCredentials()
+      holder.accept({**original, 'EE_MQTT': 'original-password', 'EE_SUPERVISOR': True, tunnel_key: 'original-tunnel'})
+      self.assertEqual(holder.get(tunnel_key), 'original-tunnel')
+
+      def during_request(eng):
+        self.assertFalse(eng.blockchain_manager.environment_exports[-1])  # Core is responsible for env installation.
+        if len(eng.blockchain_manager.max_tries) > 1:
+          self.assertEqual(os.environ['EE_MQTT_HOST'], original['EE_MQTT_HOST'])
+          self.assertEqual(os.environ['EE_MQTT_PORT'], original['EE_MQTT_PORT'])
+          self.assertEqual(os.environ['EE_MQTT_CERT'], original['EE_MQTT_CERT'])
+          self.assertEqual(os.environ['EE_SUPERVISOR'], 'false')  # The signed worker role takes effect anyway.
+          self.assertNotIn('EE_TEST_OPERATING_SETTING', os.environ)
+          self.assertEqual(holder.get('EE_MQTT'), 'original-password')
+          self.assertIsNone(holder.get(tunnel_key))
+
+      max_tries, warned, reloads = self._run([incomplete, invalid_port, {**assigned, 'EE_MQTT_PORT': None}],
+                                            holder=holder, on_call=during_request)
+      self.assertEqual((max_tries, warned, reloads), ([5, 2, 2], False, 1))
+      self.assertEqual(os.environ['EE_MQTT_PORT'], '8883')
+      self.assertEqual(os.environ['EE_TEST_OPERATING_SETTING'], '{"enabled": true}')
+      self.assertNotIn('EE_MQTT', os.environ)
+      params = {'HOST': '$EE_MQTT_HOST', 'USER': '$EE_MQTT_USER', 'PORT': '$EE_MQTT_PORT', 'PASS': '$EE_MQTT'}
+      Logger.replace_secrets(params, allow_missing=False, deferred_env_keys={'EE_MQTT'})  # Same strict stock replacement.
+      shmem = {DAUTH_CREDENTIALS_KEY: holder}
+      self.assertEqual(node_mqtt_parameters(shmem, params)['PASS'], 'assigned-password')
+      self.assertEqual(node_mqtt_parameters(shmem, params)['HOSTS'], assigned['EE_MQTT_HOSTS'])
+      with self.assertRaisesRegex(ValueError, 'unavailable for this broker'):
+        node_mqtt_parameters(shmem, {**params, 'HOST': original['EE_MQTT_HOST']})
 
   def test_a_stop_requested_before_the_first_round_sends_no_request(self):
     max_tries, warned, reloads = self._run([{"EE_SUPERVISOR": "false"}], stop_before=True)

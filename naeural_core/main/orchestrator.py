@@ -1,4 +1,5 @@
 #global dependencies
+import json
 import re
 import os
 import traceback
@@ -26,6 +27,9 @@ from naeural_core.main.orchestrator_mixins import (
 )
 from naeural_core.data import CaptureManager
 from naeural_core.config import ConfigManager
+from naeural_core.config.runtime_dauth_credentials import (
+  DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, get_dauth_credentials,
+)
 from naeural_core.config.runtime_secret_resolution import (
   RuntimeSecretResolutionError,
   build_capture_pipeline_config,
@@ -102,7 +106,7 @@ class Orchestrator(DecentrAIObject,
                    _OrchestratorUtils,
                    ):
 
-  def __init__(self, log : Logger, **kwargs):
+  def __init__(self, log : Logger, dauth_credentials=None, **kwargs):
     """Initialize orchestrator runtime state and manager placeholders.
 
     Sets every manager to None and creates the main-loop, runtime-secret and shutdown state before the base
@@ -116,6 +120,8 @@ class Orchestrator(DecentrAIObject,
     ----------
     log : Logger
       Runtime logger.
+    dauth_credentials : RuntimeDauthCredentials or None
+      Node credentials already taken from the environment, if startup constructed them.
     **kwargs
       Additional object initialization arguments.
 
@@ -166,7 +172,12 @@ class Orchestrator(DecentrAIObject,
 
     self._data_handler : MainLoopDataHandler = None
 
+    # Keep one holder for this node and pass consumers the existing runtime service reference.
     self._app_shmem = {}
+    if dauth_credentials is None and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS'):
+      dauth_credentials = RuntimeDauthCredentials()  # Support embedding the new node without the standard launcher.
+    if dauth_credentials is not None:
+      self._app_shmem[DAUTH_CREDENTIALS_KEY] = dauth_credentials
     self._app_monitor = None
     self._network_monitor = None
     self._last_checked_main_loop_iter = None
@@ -375,6 +386,10 @@ class Orchestrator(DecentrAIObject,
     "busy" is retried once instead of ending dAuth. Before, every round could make five tries, so a round
     started just before the limit could overrun it by a whole five-try round.
 
+    Parameters
+    ----------
+    None
+
     Returns
     -------
     None
@@ -401,6 +416,10 @@ class Orchestrator(DecentrAIObject,
     is running when the time limit passes ends there, within a second, and no round follows it: the node
     continues about 900 s after it began to ask, as it did with the short pauses, and not up to 300 s later.
 
+    The private credential holder validates signed broker assignments before any returned environment
+    values take effect. An unusable MQTT assignment retries like an empty reply. A signed worker role
+    takes effect immediately so a prior oracle cannot keep its exclusive grants.
+
     Examples
     --------
     >>> self._check_and_complete_environment_variables()   # refused: rounds at about 0, 22, 67, 157, 337, 637 s
@@ -410,8 +429,12 @@ class Orchestrator(DecentrAIObject,
     start_ts = time()
     done = False
     tries = 0
+    rotated_revoked_key = False
     # Stays None when a stop was requested before the first round, so the checks after the loop still work.
     dct_env_output = None
+    # Older Edge issuer plugins still look for their provisioning in the environment.
+    credentials = get_dauth_credentials(getattr(self, '_app_shmem', None))
+    installed = {}  # Only an accepted nonempty reply reaches config reload.
     # A stop requested during start-up (request_stop, called by the SIGTERM handler) ends the wait: no new
     # round starts, so a node that is asked to stop does not keep waiting for dAuth up to the time limit.
     while not done and (time() - start_ts) < CHECK_AND_COMPLETE_TIMEOUT and self._return_code is None:
@@ -419,7 +442,8 @@ class Orchestrator(DecentrAIObject,
       self._maybe_announce_node_key()
       dct_env_output = self.blockchain_manager.dauth_autocomplete(
         dauth_endp=None,  # get automatically
-        add_env=True,
+        add_env=credentials is None,  # Core installs the operating fields after validating the private reply.
+        private_credentials=credentials is not None,  # Enable private intake with the matching Edge consumers.
         debug=False,
         # Five tries in the first round; each later round sends at most two requests, so one failure that is
         # not "busy" (a refused connection, a status like 530) is retried once instead of ending dAuth for
@@ -429,8 +453,24 @@ class Orchestrator(DecentrAIObject,
         sender_alias=self.cfg_eeid,
       )
       if self.blockchain_manager.dauth_revoked_by is not None:
+        if credentials is not None:
+          credentials.accept({})  # A revoked identity must never retain its grant snapshot.
         self._rotate_revoked_node_key()
-      # Will be None in case of bad URL. In that case there is no need to reattempt it.
+        rotated_revoked_key = True
+        dct_env_output = {}  # Only an accepted reply for the new identity can finish bootstrap.
+      elif credentials is not None and dct_env_output:
+        accepted = credentials.accept(dct_env_output)  # Busy or failed requests never reach the holder.
+        if accepted is None:
+          if dct_env_output.get("EE_SUPERVISOR") is False:
+            os.environ["EE_SUPERVISOR"] = "false"  # Honor role changes even when the new broker cannot be used.
+          self.P("Ignoring dAuth reply with an incomplete or invalid MQTT assignment. Retrying.", color='r')
+          dct_env_output = {}  # Use the existing stop-aware startup retry and preserve the previous broker.
+        else:
+          # Keep the SDK's legacy encoding for operating settings while the private snapshot holds credentials.
+          os.environ.update({key: value if isinstance(value, str) else json.dumps(value)
+                             for key, value in accepted.items()})
+          installed = accepted
+      # None ends requests, an accepted reply completes setup and an empty reply retries.
       done = (dct_env_output is None) or (isinstance(dct_env_output, dict) and len(dct_env_output) > 0)
 
       if not done:
@@ -457,11 +497,17 @@ class Orchestrator(DecentrAIObject,
     # and a seed node get None in the first round without sending any request (node_keeps_authorized_addrs: the
     # nodes that keep their allowed senders across restarts), and are not warned.
     if not done or (dct_env_output is None and (tries > 1 or not node_keeps_authorized_addrs())):
+      detail = 'Continuing with local environment...'
+      if rotated_revoked_key and credentials is not None:
+        detail = 'The new node key has no dAuth grants. Credentials bound to the revoked key were cleared.'
       self.P(f'WARNING: <{self.eth_address}> could not retrieve dAuth ({tries} rounds in {time() - start_ts:.1f}s, '
-             f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). Continuing with local environment...')
+             f'limit {CHECK_AND_COMPLETE_TIMEOUT}s). {detail}')
 
     if dct_env_output is not None and len(dct_env_output) > 0:
-      self.P(f'Reloading config due to dAuth modification of following env vars: {list(dct_env_output.keys())}')
+      # Show operating keys only, including the defaulted port installed by the private path.
+      if credentials is None:
+        installed = dct_env_output  # The SDK installed the legacy response directly.
+      self.P(f'Reloading config due to dAuth modification of following env vars: {sorted(installed)}')
       self.log.reload_config()
       self.P("Config reloaded.")
     return

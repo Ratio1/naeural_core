@@ -2,6 +2,7 @@ import abc
 import json
 from collections import deque
 
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials, node_mqtt_parameters
 from naeural_core.data.base.base_plugin_dct import DataCaptureThread
 from ratio1 import Session
 
@@ -33,20 +34,23 @@ class BaseDecentraiConnectorDataCapture(DataCaptureThread):
     return
 
   def _init(self):
-    # create a session object and connect to ut
+    # A node-owned session uses its configured transport without re-authorizing the node key.
+    node_credentials = get_dauth_credentials(self.shmem)
     self._session = Session(
       host=None,
       port=None,
       user=None,
       pwd=None,
       name=f'{self._device_id}_{self.cfg_name}',
-      config=self.shmem['config_communication']['PARAMS'],
+      config=node_mqtt_parameters(self.shmem, self.shmem['config_communication']['PARAMS']),
       filter_workers=self.cfg_filter_workers,
       log=self.log,
       on_heartbeat=self.heartbeat_callback,
       on_notification=self.notification_callback,
       on_payload=self.payload_callback,
       bc_engine=self.shmem[self.ct.BLOCKCHAIN_MANAGER],
+      run_dauth=node_credentials is None,
+      auto_configuration=node_credentials is None,
     )
     return
 

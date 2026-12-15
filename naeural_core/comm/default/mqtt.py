@@ -7,6 +7,7 @@ TODO:
 from naeural_core.comm import MQTTWrapper
 from naeural_core import constants as ct
 from naeural_core.comm.base import BaseCommThread
+from naeural_core.config.runtime_dauth_credentials import node_mqtt_parameters
 
 _CONFIG = {
   **BaseCommThread.CONFIG,
@@ -31,8 +32,23 @@ class MQTTCommThread(BaseCommThread):
     return
 
   def startup(self):
+    """Resolve the MQTT transport after the base class merges node overrides.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The comm manager constructs the thread before starting its loop.
+    """
     super().startup()
-    return
+    # Reject mismatched node overrides before launching the communication thread.
+    node_mqtt_parameters(self.shmem, self._config)
 
   @property
   def send_to(self):
@@ -71,8 +87,10 @@ class MQTTCommThread(BaseCommThread):
       self.P('Using defined `_post_on_message` for incoming commands')
       post_on_message = self._post_on_message
 
+    # Only the MQTT wrapper retains the resolved password.
+    transport_config = node_mqtt_parameters(self.shmem, self._config)
     self._controller = MQTTWrapper(
-      log=self.log, config=self._config, recv_buff=self._recv_buff,
+      log=self.log, config=transport_config, recv_buff=self._recv_buff,
       send_channel_name=self._send_channel_name, recv_channel_name=self._recv_channel_name,
       comm_type=self._comm_type,
       post_default_on_message=post_on_message,

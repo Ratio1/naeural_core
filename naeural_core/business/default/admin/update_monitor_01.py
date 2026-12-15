@@ -53,8 +53,39 @@ Examples:
  
 """
 from naeural_core.business.base import BasePluginExecutor
+from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import GIT_TOKEN_REF, get_dauth_credentials
 from naeural_core.utils.process_credentials import REDACTED, redact_command
 import os
+
+
+def _update_token(monitor):
+  """Resolve the configured version-check credential at the HTTP boundary.
+
+  Parameters
+  ----------
+  monitor : UpdateMonitor01Plugin
+    Updater with a configured token or the stock dAuth reference.
+
+  Returns
+  -------
+  str or None
+    Credential for this version request.
+
+  Examples
+  --------
+  >>> _update_token(monitor)  # doctest: +SKIP
+  """
+  token = monitor.cfg_version_token
+  if token != GIT_TOKEN_REF:
+    return token  # Preserve explicit custom and public update settings.
+  credentials = get_dauth_credentials(getattr(monitor, 'global_shmem', None))
+  if credentials is None:
+    return os.getenv("EE_GITVER")  # Keep the standalone/legacy resolver available.
+  if (getattr(monitor, '_stream_id', None) == ct.CONST_ADMIN_PIPELINE_NAME
+      and getattr(monitor, 'cfg_instance_id', None) == "UPDATE_MONITOR_01_INST"):
+    return credentials.get("EE_GITVER")  # The private grant is specific to the node's update monitor.
+  return None
 
 
 class UpdateCt:
@@ -487,7 +518,7 @@ class UpdateMonitor01Plugin(BasePluginExecutor):
     """
     ver = None
     branch = self.docker_branch if self.runs_in_docker else self.log.git_branch
-    token = self.cfg_version_token
+    token = _update_token(self)
     url0 = self.cfg_version_url
     if isinstance(url0, str) and url0.startswith('http'):
       if '{}' in url0:
@@ -566,12 +597,13 @@ class UpdateMonitor01Plugin(BasePluginExecutor):
       return
     
     branch = self.docker_branch if self.runs_in_docker else self.log.git_branch
-    token = self.cfg_version_token
     url0 = self.cfg_version_url
-        
-    self.P("Running git ver check{} at {} runnig time. Forced restart: {}. YAML: {}. URL/Branch/Token: {} / {} / {}".format(
+
+    # Do not include an update credential in status, including one embedded in a URL.
+    safe_url = redact_command(url0, {}, extra_values=(_update_token(self),))
+    self.P("Running git ver check{} at {} runnig time. Forced restart: {}. YAML: {}. URL/Branch: {} / {}".format(
       self._update_monitor_count, self.get_node_running_time_str(), self.needs_forced_restart(), self.cfg_use_yaml,
-      url0, branch, token
+      safe_url, branch
     ))
     server_ver = self.get_git_server_version()
     self.P("  Received: {}".format(server_ver))

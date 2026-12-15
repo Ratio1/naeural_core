@@ -1,4 +1,5 @@
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials, node_mqtt_parameters
 from ratio1 import Session
 
 __VER__ = '0.1.0.0'
@@ -34,14 +35,32 @@ class NaeuralFastApiWebApp(BasePlugin):
     return
 
   def on_init(self):
-    # !!!This approach, although works, will not be allowed in the future because it's not safe
-    # TODO: maybe refactor after the new requests system is done
+    """Start the app's MQTT session on the configured node transport.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The plugin lifecycle calls on_init() before handling app requests.
+    """
+    shmem = self.global_shmem
+    node_dauth = get_dauth_credentials(shmem) is not None
+    # Resolve the shared password reference on a private transport copy.
+    params = node_mqtt_parameters(shmem, shmem['config_communication']['PARAMS'])
     self.session = Session(
       name=f'{self.str_unique_identification}',
-      config=self.global_shmem['config_communication']['PARAMS'],
+      config=params,
       log=self.log,
-      bc_engine=self.global_shmem[self.ct.BLOCKCHAIN_MANAGER],
+      bc_engine=shmem[self.ct.BLOCKCHAIN_MANAGER],
       on_payload=self.debug_on_payload,
+      auto_configuration=not node_dauth,  # Standalone or older Edge integrations retain legacy startup.
+      run_dauth=not node_dauth,  # A node-owned connection already has its authorized local or assigned profile.
     )
     super(NaeuralFastApiWebApp, self).on_init()
     self.__maybe_load_persistence_data()

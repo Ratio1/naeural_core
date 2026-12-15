@@ -258,6 +258,14 @@ orders new starts against same-job retirements even after the config file is
 removed. Historical per-node overlays are checked for local mounts. Instance
 commands still address the active tracked attempt.
 
+Deeploy uses `start_force_edit_v1` after an owner or authorized editor signs
+the separate Force edit approval. It retains the same complete-config, local
+occupancy, identity, shutdown and revision checks while admitting local
+mounts. A worker uses its own local storage. Volume recreation,
+synchronization and one-time commands remain outside this action. The journal
+binds an admitted attempt to its Force edit mode across retries and restarts.
+Earlier workers reject this action before writing the proposed configuration.
+
 An active journal row with a blank job ID needs historical evidence before
 replacement. The start can carry `DEEPLOY_OPERATION.predecessor` with `pointer`
 and `operation`, the unchanged signed publication pointer and completed

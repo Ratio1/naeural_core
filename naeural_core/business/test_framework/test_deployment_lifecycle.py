@@ -2371,8 +2371,8 @@ class DeploymentCommandTest(unittest.TestCase):
     source = Path(__file__).resolve().parents[2] / "config" / "config_manager_commands.py"
     handlers = _load_class_from_source(source, "ConfigCommandHandlers", extra_globals={
       "OPERATION_KEY": module.OPERATION_KEY, "SERVICE_KEY": module.SERVICE_KEY,
-      "STATELESS_REPLACEMENT_START": module.STATELESS_REPLACEMENT_START,
-    }, strip_text=("from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, STATELESS_REPLACEMENT_START\n",))
+      "REPLACEMENT_STARTS": module.REPLACEMENT_STARTS,
+    }, strip_text=("from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, REPLACEMENT_STARTS\n",))
     with tempfile.TemporaryDirectory() as directory:
       journal = os.path.join(directory, "journal")
       retired = config("retire", "retire", 0)
@@ -2571,6 +2571,59 @@ class DeploymentCommandTest(unittest.TestCase):
       rebooted.records["later|deploy"]["status"] = "stopped"
       self.assertTrue(rebooted.admit(restore, "oracle", True))
 
+  def test_force_edit_requires_its_action_and_fences_same_worker_storage(self):
+    """Admit a tracked Force edit with mounts and bind the mode to its attempt.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Uses a synthetic mounted worker and a temporary journal.
+
+    Examples
+    --------
+    >>> self.test_force_edit_requires_its_action_and_fences_same_worker_storage()  # doctest: +SKIP
+    """
+    with tempfile.TemporaryDirectory() as directory:
+      journal = os.path.join(directory, "journal")
+      lifecycle = DeploymentLifecycle(journal, "node")
+      candidate = config(action=module.FORCE_EDIT_START, revision=3)
+      candidate.update(OWNER="owner", DEEPLOY_SPECS={"job_id": 31, "revision": 3, "secret_revision": "operation:deploy"})
+      candidate["DEEPLOY_OPERATION"]["job_id"] = 31
+      candidate["PLUGINS"][0]["INSTANCES"][0]["VOLUMES"] = {"./saved": "/data"}
+      candidate["PLUGINS"][0]["INSTANCES"][0]["SYNC"] = {"ENABLED": False}
+      previous = deepcopy(candidate)  # The same stable component also owns the local mount in the older revision.
+      previous["DEEPLOY_SPECS"]["revision"] = 2
+      previous.pop("DEEPLOY_OPERATION")
+      harness = self.harness(lifecycle, previous)
+      harness.owner.bc = SimpleNamespace(node_address_to_eth_address=lambda _: "eth", get_eth_oracles=lambda: ["eth"])
+      harness.P = harness._create_notification = lambda *args, **kwargs: None
+      harness._check_duplicate_last = lambda **kwargs: False
+      harness.keep_good_stream = lambda pipeline: pipeline
+      harness._save_stream_config = lambda pipeline: None
+      harness._apply_delta_to_config = lambda base, delta: dict(base, **delta)
+      legacy = deepcopy(candidate)
+      legacy["DEEPLOY_OPERATION"]["action"] = module.STATELESS_REPLACEMENT_START
+      harness.update_config_stream(self.command(legacy), "oracle-id", "session")
+      self.assertEqual(harness.dct_config_streams["app"], previous)
+      for override in ({"INSTANCE_COMMAND": "once"}, {"SYNC": {"ENABLED": True}}, {"SYNC": "on"}):
+        commanding = deepcopy(candidate)
+        commanding["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"] = {"byNode": {"node": override}}
+        harness.update_config_stream(self.command(commanding), "oracle-id", "session")
+      self.assertFalse(lifecycle.records)  # Neither refused action may supersede the old job.
+      candidate["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"] = {"byNode": {"node": {"SYNC": {"ENABLED": False}}}}
+      harness.update_config_stream(self.command(candidate), "oracle-id", "session")
+      active = harness.dct_config_streams["app"]
+      self.assertEqual(active["PLUGINS"], candidate["PLUGINS"])
+      rebooted = DeploymentLifecycle(journal, "node")
+      self.assertTrue(rebooted.records["operation|deploy"]["force_edit"])
+      self.assertTrue(rebooted.allowed(active))
+      self.assertFalse(rebooted.allowed(previous))
+      self.assertFalse(rebooted.admit(active, "oracle", True))  # A plain tracked START cannot change the approved mode.
+
   def test_stateless_replacement_refuses_different_local_occupant(self):
     with tempfile.TemporaryDirectory() as directory:
       service = DeploymentLifecycle(os.path.join(directory, "journal"), "node")
@@ -2646,8 +2699,8 @@ class DeploymentCommandTest(unittest.TestCase):
     )
     commands = _load_class_from_source(source, "ConfigCommandHandlers", extra_globals={
       "ct": constants, "OPERATION_KEY": "DEEPLOY_OPERATION", "SERVICE_KEY": "deeploy_lifecycle",
-      "STATELESS_REPLACEMENT_START": module.STATELESS_REPLACEMENT_START,
-    }, strip_text=("from naeural_core import constants as ct\n", "from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, STATELESS_REPLACEMENT_START\n"))
+      "REPLACEMENT_STARTS": module.REPLACEMENT_STARTS,
+    }, strip_text=("from naeural_core import constants as ct\n", "from naeural_core.business.deployment_lifecycle import OPERATION_KEY, SERVICE_KEY, REPLACEMENT_STARTS\n"))
     harness = commands()
     harness.shmem = {"deeploy_lifecycle": service}
     harness.dct_config_streams = {"app": current}

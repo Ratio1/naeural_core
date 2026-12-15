@@ -21,6 +21,8 @@ from copy import deepcopy
 OPERATION_KEY = "DEEPLOY_OPERATION"
 SERVICE_KEY = "deeploy_lifecycle"
 STATELESS_REPLACEMENT_START = "start_stateless_replacement_v1"
+FORCE_EDIT_START = "start_force_edit_v1"
+REPLACEMENT_STARTS = (STATELESS_REPLACEMENT_START, FORCE_EDIT_START)
 STATELESS_ABORT_QUERY = "query_stateless_abort_v1"
 NEVER_STARTED = "never_started"
 OBSERVATION_HKEY = "DEEPLOY_NODE_OPERATIONS"
@@ -56,16 +58,19 @@ ERRORS = {
 RECOVERABLE_ERRORS = ("WORKLOAD_START_FAILED", "IMAGE_PULL_FAILED")
 
 
-def stateless_worker_identities(config):
-  """Read the stable component IDs accepted for stateless replacement.
+def stateless_worker_identities(config, *, force_edit=False):
+  """Read the stable component IDs accepted for replacement.
 
   Application state is attested separately by the signed wallet request. The
-  runtime excludes managed services, local mounts, synchronization and one-time commands.
+  runtime accepts local mounts only for a Force edit command and excludes
+  synchronization and one-time commands from either replacement path.
 
   Parameters
   ----------
   config : dict
     The complete deployed or requested pipeline.
+  force_edit : bool, optional
+    Permit local storage declarations under the dedicated worker command.
 
   Returns
   -------
@@ -89,10 +94,19 @@ def stateless_worker_identities(config):
     if not isinstance(signature, str) or not signature.strip() or not group.get("INSTANCES"):
       raise ValueError("Replacement requires plugins with stable signatures and instance IDs.")
     for instance in group["INSTANCES"]:
-      if (any(instance.get(key) for key in (*local_mounts, "INSTANCE_COMMAND"))
-          or not isinstance(instance.get("SYNC") or {}, dict)
-          or (instance.get("SYNC") or {}).get("ENABLED", False) is not False):
+      sync = instance.get("SYNC")
+      if (instance.get("INSTANCE_COMMAND")
+          or (not force_edit and any(instance.get(key) for key in local_mounts))
+          or not isinstance(sync or {}, dict)
+          or (sync or {}).get("ENABLED", False) is not False
+          or (force_edit and sync is not None and (not isinstance(sync, dict) or sync.get("enabled", False) is not False))):
         raise ValueError("Replacement cannot use local mounts, synchronization or one-time commands.")
+      if force_edit:
+        volumes = instance.get("FIXED_SIZE_VOLUMES")
+        if volumes is not None and (not isinstance(volumes, dict) or any(
+            not isinstance(volume, dict) or volume.get("FORCE_RECREATE", False) is not False for volume in volumes.values()
+        )):
+          raise ValueError("Force edit cannot recreate or apply malformed fixed-size volumes.")
       for field, overrides in instance.items():
         if field.upper() not in ("PER_NODE_CONFIG", "PERNODECONFIG") or not overrides:
           continue
@@ -106,9 +120,18 @@ def stateless_worker_identities(config):
             candidates.extend(values.values())
           else:
             candidates.append(values)
-        if any(isinstance(overlay, dict) and any(key.upper() in local_mounts and val for key, val in overlay.items())
-               for overlay in candidates):
-          raise ValueError("Replacement cannot use per-worker local mounts.")
+        for overlay in candidates:
+          if not isinstance(overlay, dict):
+            if force_edit:
+              raise ValueError("Replacement requires a valid per-worker configuration.")
+            continue  # Keep the released stateless overlay interpretation.
+          for key, value in overlay.items():
+            field_name = key.upper()
+            if force_edit and field_name == "SYNC" and (
+                not isinstance(value, dict) or any(value.get(flag, False) is not False for flag in ("ENABLED", "enabled"))):
+              raise ValueError("Replacement cannot use per-worker synchronization.")
+            if value and field_name in (("INSTANCE_COMMAND",) if force_edit else local_mounts):
+              raise ValueError("Replacement cannot use these per-worker overrides.")
       instance_id = instance.get("INSTANCE_ID")
       if not isinstance(instance_id, str) or not instance_id:
         raise ValueError("Replacement requires plugins with stable signatures and instance IDs.")
@@ -647,7 +670,8 @@ class DeploymentLifecycle:
     if operation.get("attempt") not in ("deploy", "restore", "retire"):
       raise ValueError("Invalid deployment attempt")
     repair_start = operation.get("action") == "start_repaired_worker_v1"
-    replacement_start = operation.get("action") == STATELESS_REPLACEMENT_START
+    replacement_start = operation.get("action") in REPLACEMENT_STARTS
+    force_edit = operation.get("action") == FORCE_EDIT_START
     if repair_start or replacement_start:
       operation = dict(operation, action="start")  # Give a verified repair the regular tracked runtime lifecycle.
     if operation.get("action") not in ("start", "stop", "retire"):
@@ -680,7 +704,9 @@ class DeploymentLifecycle:
             or not isinstance(config.get("OWNER"), str) or not config["OWNER"]
             or specs.get("secret_revision") != operation["operation_id"] + ":deploy"):
           return False
-        stateless_worker_identities(config)  # A refused payload must leave the previous attempt active.
+        stateless_worker_identities(config, force_edit=force_edit)  # Validate before displacing the previous attempt.
+      if current and operation["action"] == "start" and current.get("force_edit", False) != force_edit:
+        return False  # A retry cannot change the approved mode of a journaled attempt.
       if repair_start:
         parent = operation.get("parent_operation_id")
         job_id = operation.get("job_id")
@@ -743,6 +769,8 @@ class DeploymentLifecycle:
           current["job_id"] = operation["job_id"]  # Bind tracked local occupancy even after its config is removed.
         if replacement_start:
           current["stateless_replacement"] = True
+          if force_edit:
+            current["force_edit"] = True  # Keep the newer action bound to this attempt across restart.
         if repair_start:
           current.update(parent_operation_id=parent, job_id=job_id)  # The already-stopped worker also fences legacy replay.
         if unseen_abort:
@@ -841,6 +869,7 @@ class DeploymentLifecycle:
     True
     """
     operation = incoming[OPERATION_KEY]
+    force_edit = operation.get("action") == FORCE_EDIT_START  # A tracked legacy start never grants local-data consent.
     job_id = str(operation.get("job_id"))
     specs = previous.get("DEEPLOY_SPECS") or {}
     tracked = previous.get(OPERATION_KEY)
@@ -848,7 +877,7 @@ class DeploymentLifecycle:
     if admitted.get("stateless_replacement"):
       # The operation ID is immutable. A resend cannot introduce a component missing from the admission journal.
       accepted = {(item["signature"], item["instance_id"]) for item in admitted["instances"]}
-      if stateless_worker_identities(incoming) != accepted:
+      if admitted.get("force_edit", False) != force_edit or stateless_worker_identities(incoming, force_edit=force_edit) != accepted:
         return False
     legacy = self.legacy_replacement_row(incoming["NAME"])
     if legacy is not None:
@@ -857,11 +886,11 @@ class DeploymentLifecycle:
       row = self.records[self.key(legacy)]
       instances = [(item["signature"], item["instance_id"]) for item in row["instances"]]
       if len(instances) != len(predecessor[1]) or frozenset(instances) != predecessor[1] or (
-          stateless_worker_identities(incoming) != predecessor[1]):
+          stateless_worker_identities(incoming, force_edit=force_edit) != predecessor[1]):
         return False  # Require agreement between signed placement, local journal and requested components.
       if not previous:
         return True
-      return self._matches_legacy_occupant(incoming, previous, legacy, predecessor[1])
+      return self._matches_legacy_occupant(incoming, previous, legacy, predecessor[1], force_edit=force_edit)
     if predecessor is not None:
       return False  # Ownership changed while the worker was checking remote evidence.
     # Journal state also owns the name when the canonical config is newer, unavailable or already removed.
@@ -879,7 +908,7 @@ class DeploymentLifecycle:
       # The previous config file can still be present after both journal transitions were committed.
       displaced = self.records.get(admitted["legacy_predecessor_key"], {})
       if (not displaced.get("active") and str(displaced.get("job_id")) == job_id
-          and self._matches_legacy_occupant(incoming, previous, displaced, accepted)):
+          and self._matches_legacy_occupant(incoming, previous, displaced, accepted, force_edit=force_edit)):
         return True
     if (str(specs.get("job_id")) != job_id
         or str(previous.get("OWNER", "")).lower() != str(incoming.get("OWNER", "")).lower()):
@@ -890,12 +919,12 @@ class DeploymentLifecycle:
       return False  # A delayed replacement must not overwrite a newer tracked deployment.
     try:
       # BusinessManager restarts a matching plugin under the new attempt only after its old instance stops locally.
-      return stateless_worker_identities(incoming) == stateless_worker_identities(previous)
+      return stateless_worker_identities(incoming, force_edit=force_edit) == stateless_worker_identities(previous, force_edit=force_edit)
     except ValueError:
       return False
 
   @staticmethod
-  def _matches_legacy_occupant(incoming, previous, row, components):
+  def _matches_legacy_occupant(incoming, previous, row, components, *, force_edit=False):
     """Check a surviving configuration against the exact tracked predecessor.
 
     Parameters
@@ -904,6 +933,8 @@ class DeploymentLifecycle:
       Proposed pipeline, existing canonical config and verified legacy row.
     components : frozenset
       Verified component identities.
+    force_edit : bool, optional
+      Permit local storage in the verified occupant's configuration.
 
     Returns
     -------
@@ -924,7 +955,7 @@ class DeploymentLifecycle:
             and type(tracked.get("revision")) is int and tracked["revision"] == row["revision"]
             and str(previous.get("OWNER", "")).lower() == str(incoming.get("OWNER", "")).lower()
             and all(tracked.get(field) == row[field] for field in ("operation_id", "attempt", "coordinator"))
-            and stateless_worker_identities(previous) == components)
+            and stateless_worker_identities(previous, force_edit=force_edit) == components)
 
   def _has_attempt_binding(self, key, current, business):
     """Look for an exact local configuration or runtime attempt under admission.

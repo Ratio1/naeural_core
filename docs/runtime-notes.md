@@ -72,14 +72,16 @@ In the legacy crossed layout, that receive channel belongs to `COMMANDCONTROL`.
 | Broker connection | `connection_state` reflects CONNACK. `broker_slot` is the candidate's position in the configured list. `reconnect_count` counts successful connections after the first. |
 | Broker subscription | `subscription_state` reflects SUBACK. The legacy `RCV` flag can already be true after local request acceptance. |
 | MQTT delivery | `received_count` and `first_received_at` / `last_received_at` describe the current connection. Timestamps are UTC Unix seconds. `receive_age_seconds` is elapsed time, `received_total` spans the communicator's lifetime, and `delivery_silent` flags confirmed periodic receivers that have gone quiet. |
-| Consumer processing | `processed_count` spans the communicator's lifetime. On CTRL, `processing_stage` is `netmon_commit` and counts successful registrations. For command and other generic consumers, `consumer_json` counts nonduplicate decoded objects returned to a consumer, before any command authorization or plugin execution. A passive copy without a consumer remains at zero. A disabled receiver has no processing stage. |
+| Consumer processing | `processed_count` spans the communicator's lifetime. On CTRL, `processing_stage` is `netmon_commit` and counts NetMon registration calls that return normally after ingress checks, the same outcome as `HEARTBEAT_INGRESS.processor.committed`. For command and other generic consumers, `consumer_json` counts nonduplicate decoded objects returned to a consumer, before any command authorization or plugin execution. A passive copy without a consumer remains at zero. A disabled receiver has no processing stage. |
 
 `last_failure_reason` records the most recent diagnostic failure. Central broadcast CTRL receivers
 expect periodic delivery. Local routes, targeted-only CTRL, event-driven channels and policy-disabled
 receivers only report their observed activity. Processing may drain items queued before reconnect,
-so use the current connection's delivery counter to check new broker delivery. When commits rise,
-use NetMon's peer freshness to check the specific peer. Older SDKs continue to supply the legacy
-status fields. The sanitized SDK transport events and additive `MQTT_RECEIVE` object require both updates.
+so use the current connection's delivery counter to check new broker delivery. Use NetMon's peer
+freshness to check whether the peer's cache advanced. NetMon can skip writing a heartbeat with a
+duplicate timestamp, and epoch accounting can filter observations separately, even when the registration
+call returns normally. Older SDKs continue to supply the legacy status fields. The sanitized SDK
+transport events and additive `MQTT_RECEIVE` object require both updates.
 
 ## Heartbeats and ingress
 

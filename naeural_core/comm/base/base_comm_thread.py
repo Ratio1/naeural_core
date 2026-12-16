@@ -830,7 +830,7 @@ class BaseCommThread(
     Returns
     -------
     str
-      Processor outcome, including successful NetMon registration as ``committed``.
+      Processor outcome. ``committed`` means the NetMon registration call returned normally.
 
     Examples
     --------
@@ -842,7 +842,7 @@ class BaseCommThread(
     if outcome != 'invalid_json':
       self._last_activity = time()
     if outcome == 'committed':
-      self._record_receive_processed()  # Use actual NetMon registration, after decode and duplicate checks.
+      self._record_receive_processed()  # Count the returned registration call after ingress checks.
     return outcome
 
   def _record_receive_processed(self):

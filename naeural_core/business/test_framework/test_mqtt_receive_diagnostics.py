@@ -210,3 +210,46 @@ class TestMqttReceiveDiagnostics(TestCase):
     manager.process_decrypted_command.assert_not_called()
     self.assertFalse(verify.call_args.kwargs['log_hash_sign_fails'])  # The verifier's own logs must be quiet.
     self.assertNotIn(SYNTHETIC_MARKER, str((manager.P.call_args_list, manager._create_notification.call_args_list)))
+
+  def test_encrypted_flag_stays_out_of_command_logs(self):
+    """Keep the encryption flag private whether the sender is allowed or rejected.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An arbitrary truthy flag follows the existing encrypted command path.
+    """
+    for allowed in (True, False):
+      with self.subTest(allowed=allowed):
+        manager = CommunicationManager.__new__(CommunicationManager)
+        manager.log = SimpleNamespace(config_data={ct.CONFIG_STARTUP_v2.K_EE_ID: 'test'})
+        manager._environment_variables = {'ACCEPT_UNENCRYPTED_COMMANDS': False}
+        verifier = SimpleNamespace(
+          address='test', eth_enabled=False,
+          verify=Mock(return_value=SimpleNamespace(valid=True)),
+          decrypt=Mock(return_value='{"ACTION": "NOOP", "PAYLOAD": {}}'),
+          is_allowed=Mock(return_value=allowed),
+        )
+        manager.shmem = {ct.BLOCKCHAIN_MANAGER: verifier}
+        manager.P = Mock()
+        manager._create_notification = Mock()
+        manager._verify_whitelist_command = Mock(return_value=False)
+        manager.process_decrypted_command = Mock()
+        manager.process_command_message({
+          ct.EE_ID: 'test',
+          ct.COMMS.COMM_RECV_MESSAGE.K_SENDER_ADDR: 'sender',
+          ct.COMMS.COMM_RECV_MESSAGE.K_EE_IS_ENCRYPTED: SYNTHETIC_MARKER,
+          ct.COMMS.COMM_RECV_MESSAGE.K_EE_ENCRYPTED_DATA: 'ciphertext',
+        })
+
+        verifier.decrypt.assert_called_once_with(encrypted_data_b64='ciphertext', sender_address='sender', debug=False)
+        verifier.is_allowed.assert_called_once_with('sender')
+        self.assertEqual(manager.process_decrypted_command.called, allowed)
+        self.assertNotIn(SYNTHETIC_MARKER, str((manager.P.call_args_list, manager._create_notification.call_args_list)))

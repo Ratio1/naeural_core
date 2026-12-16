@@ -1106,9 +1106,7 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       else:
         # now that the message is decrypted, we can check if it is allowed or not as well
         # as if it is whitelisted or not
-        self.P("INCOMING: Message pre-processed (is_encrypted: {}), verifying allow list...".format(
-          is_encrypted
-        ))
+        self.P('INCOMING: Checking the command allow list.')  # The encryption flag can contain arbitrary input.
         # verify() checks the signature with the key of the envelope EE_SENDER,
         # so a valid signature proves the command comes from sender_addr.
         signed_sender = sender_addr if validated_command else None

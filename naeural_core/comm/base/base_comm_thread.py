@@ -1,7 +1,6 @@
 import abc
 import json
 import os
-import traceback
 
 import numpy as np
 import uuid
@@ -821,12 +820,47 @@ class BaseCommThread(
     return self._heartbeat_ingress_processor.authenticate(raw_message)
 
   def _commit_authenticated_heartbeat(self, authenticated):
+    """Commit a heartbeat through the same NetMon boundary in both ingress modes.
+
+    Parameters
+    ----------
+    authenticated : object
+      Heartbeat authentication result from the ingress processor.
+
+    Returns
+    -------
+    str
+      Processor outcome, including successful NetMon registration as ``committed``.
+
+    Examples
+    --------
+    >>> # The ordered worker and synchronous fallback both call this method.
+    """
     outcome = self._heartbeat_ingress_processor.commit_authenticated(
       authenticated,
     )
     if outcome != 'invalid_json':
       self._last_activity = time()
+    if outcome == 'committed':
+      self._record_receive_processed()  # Use actual NetMon registration, after decode and duplicate checks.
     return outcome
+
+  def _record_receive_processed(self):
+    """Allow the active transport to observe successful consumer processing.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Transports without diagnostics use this no-op.
+    """
+    return
 
   def _process_raw_heartbeat_message(self, raw_message):
     authenticated = self._authenticate_raw_heartbeat_message(raw_message)
@@ -1177,25 +1211,16 @@ class BaseCommThread(
         if len(publish_result['failed_targets']) > 0:
           self._last_send_outcome = 'retry_pending'
           self._last_send_retry_targets = list(publish_result['failed_targets'])
-          attempted_targets = [x if x is not None else '<broadcast>' for x in publish_result['attempted_targets']]
-          failed_targets = [x if x is not None else '<broadcast>' for x in publish_result['failed_targets']]
-          failed_error_lines = [
-            "  - {}: {}".format(target, error)
-            for target, error in zip(failed_targets, publish_result['failed_errors'])
-          ]
           self.has_send_conn = False
-          msg = "Failed to publish payload {} to targets [{}].".format(
-            signed_data.get(ct.PAYLOAD_DATA.EE_PAYLOAD_PATH, '<Unknown path>'),
-            ", ".join(attempted_targets),
+          msg = "Transport publish failed for {} of {} targets.".format(
+            len(publish_result['failed_targets']),  # Targets and transport errors can include raw broker metadata.
+            len(publish_result['attempted_targets']),
           )
-          if len(failed_error_lines) > 0:
-            msg += "\n" + "\n".join(failed_error_lines)
           self.P(msg, color='r')
           self._create_notification(
             notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
             msg=msg,
             displayed=True,
-            autocomplete_info=True
           )
           is_ok = 0
         else:
@@ -1209,33 +1234,42 @@ class BaseCommThread(
         )
         self._last_send_outcome = 'terminal_dropped_oversize'
         is_ok = 1 # we return 1 to signal that the message was dropped and should not be preserved
-    except Exception as exc:
+    except Exception:
       self._last_send_outcome = 'retry_pending'
       self.has_send_conn = False
-      msg = "`send_wrapper` error on payload {} -> {}\n{}".format(
-        data.get(ct.PAYLOAD_DATA.EE_PAYLOAD_PATH, "<Unknown path>"), exc,
-        traceback.format_exc()
-      )
+      msg = 'Message preparation or transport publish failed.'  # Avoid payload fields and arbitrary exception text.
       self.P(msg, color='r')
       self._create_notification(
         notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
         msg=msg,
         displayed=True,
-        autocomplete_info=True
       )
     return is_ok
 
   def maybe_fill_recv_buffer_wrapper(self):
+    """Poll the active transport and clear receive readiness on error.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Communicator loops call this before draining received messages.
+    """
     try:
       self._maybe_fill_recv_buffer()
-    except Exception as e:
+    except Exception:
       self.has_recv_conn = False
-      msg = "maybe_fill_recv_buffer_wrapper err: {}".format(e)
+      msg = 'Transport receive failed.'  # The exception can include untrusted connection or message data.
       self.P(msg, color='r')
       self._create_notification(
         notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
         msg=msg,
-        autocomplete_info=True
       )
     return
 
@@ -1326,23 +1360,47 @@ class BaseCommThread(
     return logs
   
   def already_received(self, data):
+    """Decide whether a received envelope repeats a recently observed hash.
+
+    Parameters
+    ----------
+    data : dict
+      Parsed message envelope.
+
+    Returns
+    -------
+    bool
+      True when the envelope hash is already present in the deduplication window.
+
+    Examples
+    --------
+    >>> # Repeated hashes are dropped before the generic consumer observes them.
+    """
     payload_hash = data.get(ct.PAYLOAD_DATA.EE_HASH, None)
-    initiator_id = data.get(ct.PAYLOAD_DATA.INITIATOR_ID, None)
-    initiator_addr = data.get(ct.PAYLOAD_DATA.EE_SENDER, None)
-    action = data.get(ct.COMMS.COMM_SEND_MESSAGE.K_ACTION, None)
     already_received = False    
     if payload_hash is not None:
       already_received = payload_hash in self.__deque_received_hashes
       if not already_received:
         self.__deque_received_hashes.append(payload_hash)
-      else:
-        self.P("Received from {}:{} duplicate '{}' payload with hash: {}".format(
-          initiator_id, initiator_addr, action, payload_hash), color='error'
-        )
     return already_received
     
 
   def get_message(self):
+    """Return the next successfully parsed, nonduplicate object to its consumer.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict or None
+      An object ready for the downstream consumer, or no usable message.
+
+    Examples
+    --------
+    >>> # The command consumer still validates authorization after this stage.
+    """
     json_msg = None
     if len(self._recv_buff) > 0:
       str_msg = self._recv_buff.popleft()
@@ -1351,13 +1409,14 @@ class BaseCommThread(
       try:
         json_msg = json.loads(str_msg)
         self._last_activity = time()
-      except:
-        self.P("Cannot decode received message '{}'".format(str_msg), color='r')
-        json_msg = None
+      except Exception:
+        return None  # Broker delivery is observable without logging the rejected wire content.
       #endif json_msg
     #endif len
-    if json_msg is not None and self.already_received(json_msg):
-      json_msg = None
+    if not isinstance(json_msg, dict) or self.already_received(json_msg):
+      return None  # Only JSON objects can be consumed as message envelopes.
+    if not self.receives_heartbeat_channel:
+      self._record_receive_processed()  # Generic handoff precedes command validation or execution.
     return json_msg
 
   def get_messages(self):

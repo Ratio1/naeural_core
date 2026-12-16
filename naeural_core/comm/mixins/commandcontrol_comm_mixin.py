@@ -1,7 +1,6 @@
 from time import perf_counter, sleep, time
 from collections import deque
 from naeural_core import constants as ct
-import traceback
 
 
 class _CommandControlCommMixin(object):
@@ -188,18 +187,14 @@ class _CommandControlCommMixin(object):
         sleep_time = max(1 / loop_resolution - loop_time, 0.00001)
         sleep(sleep_time)  # sleep(1/25)
         self.loop_timings.append(loop_time)
-      except Exception as e:
-        err_info = self.log.get_error_info(return_err_val=False)
-        info = traceback.format_exc()
-        msg = "Exception in C&C comm thread. Forcing loop delay {}s: {}".format(
-          ct.FORCED_DELAY, err_info
-        )
-        self.P(msg + '\n' + info, color='r')
+      except Exception:
+        # A transport exception can carry broker, routing or message data.
+        msg = "Exception in C&C comm thread. Forcing loop delay {}s.".format(ct.FORCED_DELAY)
+        self.P(msg, color='r')
         sleep(ct.FORCED_DELAY)
         self._create_notification(
           notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
           msg=msg,
-          info=info,
           displayed=True,
         )
       # end try-except

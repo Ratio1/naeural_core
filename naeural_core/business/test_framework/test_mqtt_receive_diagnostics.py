@@ -43,6 +43,10 @@ class TestMqttReceiveDiagnostics(TestCase):
     --------
     >>> # Only a central broadcast CTRL route expects periodic delivery.
     """
+    class FixtureComm(MQTTCommThread):
+      # Generate properties on a test-only class so other tests cannot affect this setup.
+      pass
+
     for role, channel, topic, expected in (
       ('COMMANDCONTROL', 'CTRL_CHANNEL', 'mesh/ctrl', True),
       ('HEARTBEATS', 'CTRL_CHANNEL', 'mesh/ctrl', True),
@@ -53,17 +57,19 @@ class TestMqttReceiveDiagnostics(TestCase):
       ('COMMANDCONTROL', None, None, False),
     ):
       with self.subTest(role=role, channel=channel, topic=topic):
-        comm = MQTTCommThread.__new__(MQTTCommThread)  # Keep the actual MQTT initialization path.
+        comm = FixtureComm.__new__(FixtureComm)  # Keep the actual MQTT initialization path.
         comm._comm_type = role
         comm._recv_channel_name = channel
         comm._send_channel_name = 'CTRL_CHANNEL'
         comm._recv_buff = deque()
-        comm._config = {channel: {'TOPIC': topic}, 'DEBUG_COMM_ERRORS': False, 'EE_ID': 'test'}
-        comm.cfg_debug_comm_errors = False  # The real constructor creates config attributes dynamically.
-        comm.cfg_ee_id = 'test'
+        comm._config = {'DEBUG_COMM_ERRORS': False, ct.EE_ID: 'test'}
+        if channel is not None:
+          comm._config[channel] = {ct.COMMS.TOPIC: topic}  # Match runtime config without a disabled route key.
         comm.shmem = {}
-        comm.log = Mock()
+        comm.log = Mock(config_data={})
         comm.P = Mock()
+        comm.config_data = comm._config
+        comm.create_config_handlers()  # Read startup settings through the same generated properties as production.
         comm._maybe_reconnect_to_server = Mock()  # Delay opening a socket until startup assertions finish.
         with patch('naeural_core.comm.default.mqtt.MQTTWrapper') as wrapper:
           comm._init()

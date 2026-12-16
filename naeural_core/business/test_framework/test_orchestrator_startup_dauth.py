@@ -8,6 +8,7 @@ from naeural_core import Logger, constants as ct
 from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, node_mqtt_parameters
 from naeural_core.main import orchestrator as orchestrator_module
 from naeural_core.main.orchestrator import Orchestrator
+from ratio1.comm.mqtt_wrapper import MQTTWrapper
 
 
 class _Dauth:
@@ -200,6 +201,74 @@ class TestStartupDauth(unittest.TestCase):
     max_tries, warned, reloads = self._run([{"EE_SUPERVISOR": "false"}], stop_before=True)
     self.assertEqual(max_tries, [])
     self.assertEqual((warned, reloads), (True, 0))
+
+
+  def test_node_mqtt_login_renews_without_applying_settings(self):
+    """Verify that startup registers a bounded and scoped renewal callback.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A replacement login must leave the startup broker profile untouched.
+    """
+    username = "0xai_" + "aZ-_" * 11
+    key = "EE_MQTT_JWT_KEY"
+    startup = {"EE_MQTT": "initial", "EE_MQTT_USER": username, "EE_MQTT_HOST": "broker", "EE_MQTT_PORT": 8883,
+               "EE_MQTT_HOSTS": ["alternate"], "EE_MQTT_SECURED": True, "EE_SUPERVISOR": True, key: "synthetic-key"}
+    refused = {"EE_MQTT": "different", "EE_MQTT_USER": "another"}
+    refreshed = {**startup, "EE_MQTT": "candidate", "EE_MQTT_HOST": "different-broker", "EE_SUPERVISOR": False}
+    with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+      MQTTWrapper, "register_node_login", create=True,
+    ) as register:
+      holder = RuntimeDauthCredentials()
+      engines = []
+
+      def record_engine(engine):
+        """Bind the test blockchain identity and capture the runtime.
+
+        Parameters
+        ----------
+        engine : Orchestrator
+          Orchestrator executing the regular startup path.
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        >>> # The node identity must match the granted MQTT account.
+        """
+        engine.blockchain_manager.address = username
+        engines.append(engine)
+
+      self._run([startup], on_call=record_engine, holder=holder)
+      granted_user, token, source, hosts, port, tls = register.call_args.args
+      self.assertEqual((granted_user, token, hosts, port, tls), (username, "initial", ["broker", "alternate"], 8883, True))
+      self.assertEqual(holder.get(key), "synthetic-key")  # The eligible issuer reads only its private grant.
+      self.assertNotIn(key, os.environ)
+      self.assertNotIn("EE_MQTT", os.environ)
+      requests = engines[0].blockchain_manager
+      self.assertIs(register.call_args.kwargs["owner_engine"], requests)
+      sdk_grant = register.call_args.kwargs["broker_grant"]
+      self.assertEqual(sdk_grant["EE_MQTT"], "initial")
+      self.assertNotIn(key, sdk_grant)  # Only broker settings reach the node-owned SDK path.
+      requests.dauth_autocomplete = mock.Mock(side_effect=[refused, refreshed, None])
+      original_env = dict(os.environ)  # Renewal should not apply any other settings, even on an accepted MQTT reply.
+      self.assertIsNone(source())
+      self.assertEqual(source(), "candidate")
+      self.assertIsNone(source())
+      expected = mock.call(add_env=False, max_tries=1, request_timeout=(10, 60), mqtt_renewal=True, sender_alias="node-1")
+      self.assertEqual(requests.dauth_autocomplete.call_args_list, [expected] * 3)
+      self.assertEqual(dict(os.environ), original_env)
+      self.assertEqual(holder.get("EE_MQTT"), "initial")
 
 
 class TestStartupDauthBackoff(unittest.TestCase):

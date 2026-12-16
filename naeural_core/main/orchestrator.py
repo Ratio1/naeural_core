@@ -48,6 +48,9 @@ from naeural_core.heavy_ops import HeavyOpsManager
 from naeural_core.main.main_loop_data_handler import MainLoopDataHandler
 from naeural_core.remote_file_system import FileSystemManager
 from naeural_core.bc import DefaultBlockEngine
+from ratio1.comm.mqtt_wrapper import MQTTWrapper
+from ratio1.const.base import dAuth
+from ratio1.const.environment import ENVIRONMENT, MQTT_ENV_KEYS
 
 from naeural_core.ipfs import R1FSEngine
 
@@ -434,6 +437,8 @@ class Orchestrator(DecentrAIObject,
     dct_env_output = None
     # Older Edge issuer plugins still look for their provisioning in the environment.
     credentials = get_dauth_credentials(getattr(self, '_app_shmem', None))
+    register_login = getattr(MQTTWrapper, 'register_node_login', None)  # Older SDKs keep their existing login.
+    mqtt_capabilities = {dAuth.DAUTH_SENDER_MQTT_JWT_KEY: True} if register_login and credentials is not None else {}
     installed = {}  # Only an accepted nonempty reply reaches config reload.
     # A stop requested during start-up (request_stop, called by the SIGTERM handler) ends the wait: no new
     # round starts, so a node that is asked to stop does not keep waiting for dAuth up to the time limit.
@@ -451,6 +456,7 @@ class Orchestrator(DecentrAIObject,
         # five-try round.
         max_tries=5 if tries == 1 else 2,
         sender_alias=self.cfg_eeid,
+        **mqtt_capabilities,
       )
       if self.blockchain_manager.dauth_revoked_by is not None:
         if credentials is not None:
@@ -507,10 +513,75 @@ class Orchestrator(DecentrAIObject,
       # Show operating keys only, including the defaulted port installed by the private path.
       if credentials is None:
         installed = dct_env_output  # The SDK installed the legacy response directly.
+      elif register_login is not None:
+        self._register_node_mqtt_login(register_login, installed, credentials.get(ENVIRONMENT.EE_MQTT))
       self.P(f'Reloading config due to dAuth modification of following env vars: {sorted(installed)}')
       self.log.reload_config()
       self.P("Config reloaded.")
     return
+
+  def _register_node_mqtt_login(self, register, settings, password):
+    """Prepare per-node broker login renewal from the accepted startup profile.
+
+    The slot is available before the orchestrator starts any connection threads.
+    Renewal uses the same long-lived blockchain identity and leaves settings
+    and the existing broker assignment untouched.
+
+    Parameters
+    ----------
+    register : callable
+      Method exposed by SDK versions with per-node MQTT renewal.
+    settings : dict
+      Operating settings already validated by the private credential holder.
+    password : str or None
+      Initial private MQTT password from the same grant.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The normal startup path registers a verified per-node grant before manager initialization.
+    """
+    username = settings.get(ENVIRONMENT.EE_MQTT_USER)
+    if not username or not username.startswith('0xai_') or username != self.e2_address:
+      return  # A shared static user or unrelated login never installs a renewal source.
+
+    def request_token():
+      """Read the same node's replacement password from a single verified reply.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      str or None
+        Candidate token for the MQTT wrapper to validate before caching it.
+
+      Examples
+      --------
+      >>> # A server returning a shared login cannot replace the node's token.
+      """
+      reply = self.blockchain_manager.dauth_autocomplete(
+        add_env=False, max_tries=1, request_timeout=(10, 60), mqtt_renewal=True, sender_alias=self.cfg_eeid,
+      )
+      if isinstance(reply, dict) and reply.get(ENVIRONMENT.EE_MQTT_USER) == username:
+        return reply.get(ENVIRONMENT.EE_MQTT)  # The wrapper checks the claim and remaining lifetime.
+      return None
+
+    # Pin the routing and security scope to the startup assignment, not the renewal reply.
+    hosts = [settings[ENVIRONMENT.EE_MQTT_HOST], *settings[ENVIRONMENT.EE_MQTT_HOSTS]]
+    secured = settings.get(ENVIRONMENT.EE_MQTT_SECURED)
+    if secured is None:
+      secured = settings.get(ENVIRONMENT.EE_SECURED)
+    session_keys = MQTT_ENV_KEYS | {ENVIRONMENT.EE_ROOT_TOPIC_ENV_KEY}
+    broker_grant = {key: value for key, value in settings.items() if key in session_keys}
+    broker_grant[ENVIRONMENT.EE_MQTT] = password  # Keep the original, scoped credential for matching session transport.
+    register(username, password, request_token, hosts, settings[ENVIRONMENT.EE_MQTT_PORT],
+             str(secured).strip().upper() in ("TRUE", "1"),
+             owner_engine=self.blockchain_manager, broker_grant=broker_grant)
 
   def _rotate_revoked_node_key(self):
     """

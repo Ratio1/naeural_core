@@ -10,7 +10,20 @@ class _DefaultCommMixin(object):
     return
   
   def _post_on_message(self):
-    self.P("Received config request: {}...".format(str(self._recv_buff[-1])[:250]))
+    """Provide the passive receive callback without logging message content.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The MQTT wrapper records delivery before invoking this callback.
+    """
     return
 
   def _run_thread_default(self):

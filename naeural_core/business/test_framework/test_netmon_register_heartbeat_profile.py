@@ -486,6 +486,38 @@ class TestNetmonRegisterHeartbeatProfile(unittest.TestCase):
     }
     print("NETMON_BACKOFF_PROFILE " + json.dumps(profile, sort_keys=True))
 
+  def test_first_heartbeat_logs_without_reflecting_node_identity(self):
+    """Store and account for a new node without logging its wire labels.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # First delivery is stored, and a repeated timestamp is discarded.
+    """
+    harness = _NetmonHarness()
+    addr = '0xai_netmon-test-address-marker'
+    alias = 'netmon-test-alias-marker'
+    heartbeat = harness.make_heartbeat_body(addr, 0, 0, payload_scale=4)
+    heartbeat[ct.EE_ID] = alias  # Cover both independent labels from the heartbeat.
+    with mock.patch.object(harness.netmon, 'P') as log:
+      harness.netmon.register_heartbeat(addr, dict(heartbeat))
+      harness.netmon.register_heartbeat(addr, dict(heartbeat))  # Repeat the same transport timestamp.
+
+    log.assert_called_once()
+    self.assertNotIn(addr, str(log.call_args))
+    self.assertNotIn(alias, str(log.call_args))
+    history = harness.netmon.get_box_heartbeats(addr)
+    self.assertEqual(len(history), 1)
+    self.assertEqual(history[0][ct.EE_ID], alias)
+    self.assertEqual(harness.epoch_manager.calls, 1)
+
   def test_reader_held_heartbeat_reference_is_not_mutated_by_later_compaction(self):
     harness = _NetmonHarness()
     addr = "0xNODE_RACE"

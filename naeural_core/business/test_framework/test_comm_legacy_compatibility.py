@@ -215,10 +215,7 @@ class TestPassiveReceiveBuffer(unittest.TestCase):
         if name in ("DEFAULT", "L_DEFAULT"):
           self.assertIsInstance(comm._recv_buff, deque)
           self.assertEqual(list(comm._recv_buff), ["second", "third"])
-          if name == "DEFAULT":
-            self.assertIn("third", comm.P.call_args.args[0])
-          else:
-            comm.P.assert_not_called()
+          comm.P.assert_not_called()  # Passive observation must not log the buffered message.
           self.assertEqual(wrapper._MQTTWrapper__nr_dropped_messages, 0)
         else:
           self.assertIsInstance(comm._recv_buff, ObservableMessageBuffer)

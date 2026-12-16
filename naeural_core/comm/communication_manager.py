@@ -331,18 +331,34 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
 
 
   def _verify_command_signature(self, cmd, verify_allowed=False) -> VerifyMessage:
+    """Verify a command envelope without logging attacker-controlled fields.
+
+    Parameters
+    ----------
+    cmd : dict
+      Incoming command envelope.
+    verify_allowed : bool, optional
+      Also check the sender's allow-list status during verification.
+
+    Returns
+    -------
+    VerifyMessage
+      The underlying verification result for the authorization step.
+
+    Examples
+    --------
+    >>> # The command consumer checks the signature before decrypting the body.
+    """
     result = None
     if self.blockchain_manager is not None:
-      result = self.blockchain_manager.verify(cmd, return_full_info=True, verify_allowed=verify_allowed)
+      result = self.blockchain_manager.verify(
+        cmd, return_full_info=True, verify_allowed=verify_allowed,
+        log_hash_sign_fails=False,  # Failure details can include raw sender or envelope fields.
+      )
       if not result.valid:
-        self.P("INCOMING: Command received from sender (verify allowed: {}) addr <{}> signature verification failed: {}".format(
-          verify_allowed, result.sender, result.message
-          ),color='r'
-        )
+        self.P('INCOMING: Command signature verification failed.', color='r')
       else:
-        self.P("INCOMING: Command received from sender (verify allowed: {}) addr <{}> signature verification OK.".format(
-          verify_allowed, result.sender
-        ))
+        self.P('INCOMING: Command signature verified.')
     else:
       raise ValueError("Blockchain Manager is unavailable for verifying the incoming command data")
     return result
@@ -795,13 +811,28 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
     return inkB, outkB
 
   def get_comms_status(self):
+    """Build the per-communicator status included in the node heartbeat.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      Legacy communication stats with optional queue, ingress and transport data.
+
+    Examples
+    --------
+    >>> # AppMonitor exports this result as COMM_STATS.
+    """
     dct_stats = {}
     try:
       self.default_comm_last_active = self.log.time_to_str(
           self._dct_comm_plugins[ct.COMMS.COMMUNICATION_DEFAULT].last_activity_time
       )
-    except Exception as exc:
-      self.default_comm_last_active = f"ERROR: {exc}"
+    except Exception:
+      self.default_comm_last_active = 'ERROR: activity time unavailable'  # Keep exception data out of status.
     # endtry get last activity time
     
     keys = list(self._dct_comm_plugins.keys())
@@ -824,6 +855,11 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
         }
         if getattr(comm, 'receives_heartbeat_channel', False):
           comm_status['HEARTBEAT_INGRESS'] = comm.get_heartbeat_ingress_status()
+        get_receive_status = getattr(comm, 'get_transport_receive_status', None)
+        if callable(get_receive_status):  # Older SDKs and transport plugins can omit this capability.
+          transport_receive = get_receive_status()
+          if transport_receive is not None:
+            comm_status['MQTT_RECEIVE'] = transport_receive
         inbound_queue = comm.get_inbound_queue_status()
         if inbound_queue.get('observable'):
           comm_status['COMMAND_INBOUND_QUEUE'] = inbound_queue
@@ -900,38 +936,37 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
     return
 
   def process_decrypted_command(self, action, payload, sender_addr=None, initiator_id=None, session_id=None, validated_command=False, json_msg=None):
-    """
-    This method is called to process a command that has been decrypted.
-    We assume the command has been validated at this point, so we can proceed with processing it.
-    We can discard a command if action is None or if the action is not recognized.
+    """Queue a recognized command for dispatch after the caller authorizes it.
 
-    action: str
-      The action to be performed
+    Parameters
+    ----------
+    action : str or None
+      Name of the requested action.
+    payload : dict or None
+      The decrypted command body.
+    sender_addr : str, optional
+      The address of the sender.
+    initiator_id : str, optional
+      The identifier of the initiator.
+    session_id : str, optional
+      The session identifier.
+    validated_command : bool, optional
+      Whether signature verification succeeded.
+    json_msg : dict, optional
+      The original envelope, accepted for caller compatibility.
 
-    payload: dict
-      The payload of the command
+    Returns
+    -------
+    None
 
-    sender_addr: str
-      The address of the sender
-
-    initiator_id: str
-      The ID of the initiator
-
-    session_id: str
-      The ID of the session
-
-    validated_command: bool
-      Whether the command has been validated or not
-
-    json_msg: dict
-      The original JSON message
+    Examples
+    --------
+    >>> # The command queues store recognized actions for orchestrator dispatch.
     """
     if action is not None:
       action = action.upper()
       if payload is None:
-        self.P("  Message with action '{}' does not contain payload".format(
-          action), color='y'
-        )
+        self.P('  Command does not contain a payload.', color='y')  # The action can be unrecognized text.
         payload = {}  # initialize payload
       # endif no payload
 
@@ -948,17 +983,31 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       # endif
 
       if action not in self._command_queues.keys():
-        self.P("  '{}' - command unknown".format(action), color='y')
+        self.P('  Command action is unknown.', color='y')
       else:
         # each command is a tuple as below
         self._command_queues[action].append((payload, sender_addr, initiator_id, session_id))
       # endif
     else:
       self.P('  Message does not contain action. Nothing to process...', color='y')
-      self.P('  Message received: \n{}'.format(json_msg), color='y')
     return
 
   def process_command_message(self, json_msg):
+    """Validate and dispatch an incoming command envelope.
+
+    Parameters
+    ----------
+    json_msg : dict
+      Parsed command envelope from a CONFIG consumer.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The command drain hands each parsed envelope to this method for validation.
+    """
     device_id = json_msg.get(ct.EE_ID, None)
     action = json_msg.get(ct.COMMS.COMM_RECV_MESSAGE.K_ACTION, None)
     payload = json_msg.get(ct.COMMS.COMM_RECV_MESSAGE.K_PAYLOAD, None)
@@ -974,17 +1023,13 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       self._save_input_command(json_msg)
     #endif save_received_commands
 
-    self.P("INCOMING: Received message with action '{}' from <{}:{}>".format(
-      action, initiator_id, session_id),
-      color='y'
-    )
+    self.P('INCOMING: Received command envelope.', color='y')  # Its labels are still unverified.
     failed = False
 
     is_eth_address = self.blockchain_manager.eth_enabled and (self.blockchain_manager.eth_address == device_id)
 
     if device_id != self._device_id and device_id != self.blockchain_manager.address and not is_eth_address:
-      self.P('INCOMING:   Message is not for the current device {} != {} ({})'.format(
-        device_id, self._device_id, self.blockchain_manager.address), color='y')
+      self.P('INCOMING: Message is addressed to another device.', color='y')
       failed = True
       
     ### signature verification    
@@ -994,14 +1039,10 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
     verify_msg = self._verify_command_signature(json_msg, verify_allowed=_verify_allowed_at_signature) 
     if not verify_msg.valid:
       if self.is_secured:
-        msg = "INCOMING: Received invalid command from {}({}):{} due to '{}'. Command will be DROPPED.".format(
-          initiator_id, verify_msg.sender, json_msg, verify_msg.message
-        )
+        msg = 'INCOMING: Dropping command after signature verification failed.'
         failed = True
       else:
-        msg = "INCOMING: Received invalid command from {}({}):{} due to '{}'. Command is accepted due to UNSECURED node.".format(
-          initiator_id, verify_msg.sender, json_msg, verify_msg.message
-        )
+        msg = 'INCOMING: Continuing command checks under the unsecured-node policy.'
         failed = False
       #endif failed or not
       notif_code=ct.NOTIFICATION_CODES.COMM_RECEIVED_BAD_COMMAND if failed else None
@@ -1011,16 +1052,10 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       self._create_notification(
         notif=ct.STATUS_TYPE.STATUS_ABNORMAL_FUNCTIONING,
         msg=msg,
-        session_id=session_id,
+        session_id=None,  # The rejected envelope's session ID has no authentication.
         notif_code=notif_code,
         displayed=False,
       )
-    else:
-      if _verify_allowed_at_signature:
-        msg = "INCOMING: Command from {}({}) signature VALIDATED (verify allowed: {}).".format(
-          initiator_id, verify_msg.sender, _verify_allowed_at_signature
-        )
-        self.P(msg)
     ### end signature verification
     validated_command = verify_msg.valid 
 
@@ -1053,18 +1088,16 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
             # Senders encrypt only ACTION and PAYLOAD. The signed envelope keeps
             # EE_SENDER, EE_ID and the other routing fields: the encrypted body
             # must never override them.
-            ignored_keys = sorted(
-              k for k in dict_data
-              if k not in (ct.COMMS.COMM_RECV_MESSAGE.K_ACTION, ct.COMMS.COMM_RECV_MESSAGE.K_PAYLOAD)
+            has_ignored_keys = any(
+              key not in (ct.COMMS.COMM_RECV_MESSAGE.K_ACTION, ct.COMMS.COMM_RECV_MESSAGE.K_PAYLOAD)
+              for key in dict_data
             )
-            if len(ignored_keys) > 0:
-              self.P("INCOMING:   Ignoring envelope keys inside the encrypted body from <{}>: {}".format(
-                sender_addr, ignored_keys), color='r'
-              )
+            if has_ignored_keys:
+              self.P('INCOMING: Ignoring envelope keys inside the encrypted body.', color='r')
             json_msg[ct.COMMS.COMM_RECV_MESSAGE.K_ACTION] = action
             json_msg[ct.COMMS.COMM_RECV_MESSAGE.K_PAYLOAD] = payload
-          except Exception as e:
-            self.P("INCOMING: Error while decrypting message: {}\n{}".format(str_data, e), color='r')
+          except Exception:
+            self.P('INCOMING: Could not decode the decrypted command body.', color='r')
       # endif is_encrypted
 
       # TODO: change this value to False when all participants send encrypted messages
@@ -1073,9 +1106,7 @@ class CommunicationManager(Manager, _ConfigHandlerMixin):
       else:
         # now that the message is decrypted, we can check if it is allowed or not as well
         # as if it is whitelisted or not
-        self.P("INCOMING: Message pre-processed (is_encrypted: {}), verifying allow list...".format(
-          is_encrypted
-        ))
+        self.P('INCOMING: Checking the command allow list.')  # The encryption flag can contain arbitrary input.
         # verify() checks the signature with the key of the envelope EE_SENDER,
         # so a valid signature proves the command comes from sender_addr.
         signed_sender = sender_addr if validated_command else None

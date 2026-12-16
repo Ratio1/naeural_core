@@ -1,7 +1,6 @@
 from time import perf_counter, sleep, time
 from collections import deque
 from naeural_core import constants as ct
-import traceback
 
 
 class _CommandControlCommMixin(object):
@@ -24,10 +23,14 @@ class _CommandControlCommMixin(object):
     registration. Command retries preserve the original command payload and only
     narrow the transport targets when a multi-target publish partially fails.
 
-    A command whose preparation raises (``_prepare_command``: for example text that is not UTF-8 encodable, which
-    its encryption cannot encode) is dropped with one red line naming its action, receiver and the error, and
+    A command whose preparation raises (``_prepare_command``: for example text that its encryption cannot encode)
+    is dropped with one red line naming the failed preparation stage and
     accounted as discarded for good; the next command is taken. Before, the same command was prepared again every
     5 s for good and no later command left this thread. An error elsewhere in the loop is handled as before.
+
+    Parameters
+    ----------
+    None
 
     Returns
     -------
@@ -42,6 +45,7 @@ class _CommandControlCommMixin(object):
     self._init()
     self._start_heartbeat_ingress_worker()
     while True:
+      stage = 'loop setup'
       try:
         start_it = perf_counter()
         if self._stop:
@@ -54,7 +58,7 @@ class _CommandControlCommMixin(object):
         if debug_timings:
           self._comm_loop_timing_count("loop_iterations")
 
-        # handle send
+        stage = 'send queue processing'
         if bytes_delivered > 0:
           t_section = perf_counter() if debug_timings else None
           data = None
@@ -75,15 +79,18 @@ class _CommandControlCommMixin(object):
           if debug_timings:
             self._comm_loop_timing_add("send_buffer_poll", perf_counter() - t_section)
 
+        stage = 'send connection recovery'
         t_section = perf_counter() if debug_timings else None
         self._maybe_reconnect_send()
         if debug_timings:
           self._comm_loop_timing_add("maybe_reconnect_send", perf_counter() - t_section)
+        stage = 'receive connection recovery'
         t_section = perf_counter() if debug_timings else None
         self._maybe_reconnect_recv()
         if debug_timings:
           self._comm_loop_timing_add("maybe_reconnect_recv", perf_counter() - t_section)
 
+        stage = 'command preparation'
         if data is not None:
           msg_id, (receiver_id, receiver_addr, command), ts_added_in_buff, retry_send_to = data
           raw_command = command
@@ -92,13 +99,9 @@ class _CommandControlCommMixin(object):
           try:
             # The command as sent, its payload encrypted for the receiver.
             command = self._prepare_command(command, receiver_addr)
-          except Exception as exc:
-            # A command that cannot be prepared (text that is not UTF-8 encodable, which its encryption cannot encode,
-            # for example) fails the same way at every retry: dropped with one red line naming its action, receiver
-            # and the error, never its payload, so the commands queued behind it still leave. Before, it was prepared
-            # again every 5 s for good.
-            self.P("Dropped command {} to '{}' <{}> that cannot be prepared: {}".format(
-              raw_command.get(ct.COMMS.COMM_SEND_MESSAGE.K_ACTION), receiver_id, receiver_addr, exc), color='r')
+          except Exception:
+            # Keep the terminal discard and disclose only the stage that raised.
+            self.P('Dropped command that cannot be prepared.', color='r')
             # Accounted as a command discarded for good, as an oversized one is.
             self._finish_outbound_current(terminal_discard=True)
             # The next command is taken at the next turn.
@@ -106,6 +109,7 @@ class _CommandControlCommMixin(object):
             continue
           if debug_timings:
             self._comm_loop_timing_add("prepare_command", perf_counter() - t_section)
+          stage = 'command send'
           self.P("Sending '{}'  <{}> (LOG_SEND_COMMANDS={}){}".format(
               receiver_id, receiver_addr,
               self.cfg_log_send_commands,
@@ -143,6 +147,7 @@ class _CommandControlCommMixin(object):
             self._set_outbound_current_state('waiting_for_connection')
         # endif
 
+        stage = 'transport receive'
         if self.has_recv_conn:
           t_section = perf_counter() if debug_timings else None
           self.maybe_fill_recv_buffer_wrapper()
@@ -152,6 +157,7 @@ class _CommandControlCommMixin(object):
         # In legacy topology this instance owns CTRL; in regrouped topology it
         # owns CONFIG and this helper is a no-op. The synchronous path is the
         # worker-off rollback and retains the same auth/identity boundary.
+        stage = 'heartbeat dispatch'
         t_section = perf_counter() if debug_timings else None
         heartbeat_outcome = self._process_next_heartbeat_synchronously()
         if debug_timings:
@@ -163,6 +169,7 @@ class _CommandControlCommMixin(object):
           if heartbeat_outcome == 'committed':
             self._comm_loop_timing_count("heartbeats_received")
 
+        stage = 'receive reporting'
         now = time()
         nr_minutes = 5
         if now - self._last_check_invalid_messages >= nr_minutes * 60:
@@ -179,6 +186,7 @@ class _CommandControlCommMixin(object):
             self._comm_loop_timing_add("invalid_message_flush", perf_counter() - t_section)
         # endif
 
+        stage = 'loop timing'
         end_it = perf_counter()
         loop_time = end_it - start_it
         if debug_timings:
@@ -188,18 +196,14 @@ class _CommandControlCommMixin(object):
         sleep_time = max(1 / loop_resolution - loop_time, 0.00001)
         sleep(sleep_time)  # sleep(1/25)
         self.loop_timings.append(loop_time)
-      except Exception as e:
-        err_info = self.log.get_error_info(return_err_val=False)
-        info = traceback.format_exc()
-        msg = "Exception in C&C comm thread. Forcing loop delay {}s: {}".format(
-          ct.FORCED_DELAY, err_info
-        )
-        self.P(msg + '\n' + info, color='r')
+      except Exception:
+        # A transport exception can carry broker, routing or message data.
+        msg = f'Exception in C&C comm thread during {stage}. Forcing loop delay {ct.FORCED_DELAY}s.'
+        self.P(msg, color='r')
         sleep(ct.FORCED_DELAY)
         self._create_notification(
           notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
           msg=msg,
-          info=info,
           displayed=True,
         )
       # end try-except

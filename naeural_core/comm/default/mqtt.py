@@ -4,6 +4,8 @@ TODO:
    - here just a simple inherited class with init and _CONFIG should reside
   
 """
+from datetime import datetime
+
 from naeural_core.comm import MQTTWrapper
 from naeural_core import constants as ct
 from naeural_core.comm.base import BaseCommThread
@@ -21,6 +23,33 @@ _CONFIG = {
 
   "QOS": 2
 }
+
+
+def _safe_disconnect_timestamp(value):
+  """Accept the timestamp format shared by the SDK disconnect histories.
+
+  Parameters
+  ----------
+  value : object
+    Candidate SDK history key.
+
+  Returns
+  -------
+  str or None
+    The original second-resolution timestamp if valid.
+
+  Examples
+  --------
+  >>> _safe_disconnect_timestamp('2026-12-16 09:00:01')
+  '2026-12-16 09:00:01'
+  """
+  if type(value) is not str or len(value) != 19:
+    return None
+  try:
+    parsed = datetime.fromisoformat(value)
+  except ValueError:
+    return None  # Reject impossible calendar dates as well as arbitrary strings.
+  return value if parsed.isoformat(sep=' ', timespec='seconds') == value else None
 
 
 class MQTTCommThread(BaseCommThread):
@@ -69,18 +98,157 @@ class MQTTCommThread(BaseCommThread):
     return self._recv_channel_name is None
 
   def _get_errors(self):
-    dct_errs = self._controller.get_connection_issues()
-    err_msgs, err_times = [], []
-    for err_time in dct_errs:
-      err_msgs.append("Disconnected: " + dct_errs[err_time])
-      err_times.append(err_time)
-    return err_msgs, err_times
+    """Report disconnects using safe text and their existing timestamps.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple[list, list]
+      Disconnect messages and timestamps in wrapper order.
+
+    Examples
+    --------
+    >>> # The legacy error report uses these messages in COMM_STATS.
+    """
+    controller = getattr(self, '_controller', None)  # Status can be read during startup or shutdown.
+    if controller is None:
+      return [], []
+    try:
+      # Use the typed history alone so a disconnect cannot race a separate timestamp lookup.
+      history = controller.get_connection_issue_details()
+    except Exception:
+      history = None
+    if type(history) is dict:
+      errors, times = [], []
+      reasons = {'graceful': ' gracefully', 'unexpected': ' unexpectedly', 'unknown': ''}
+      for timestamp, entry in history.items():
+        if _safe_disconnect_timestamp(timestamp) is None or type(entry) is not dict:
+          break
+        if entry.keys() != {'kind', 'code'}:
+          break
+        kind, code = entry['kind'], entry['code']
+        if type(kind) is not str or kind not in reasons:
+          break
+        if code is not None and (type(code) is not int or not 0 <= code <= 255):
+          break
+        if (kind == 'graceful' and code not in (0, None)) or (kind == 'unexpected' and code == 0):
+          break  # The callback outcome and a supplied code must agree.
+        suffix = '' if code is None else f' (code={code})'
+        errors.append(f'MQTT broker disconnected{reasons[kind]}{suffix}.')
+        times.append(timestamp)
+      else:
+        return errors, times  # The entire snapshot was valid, including an empty history.
+
+    try:
+      legacy = controller.get_connection_issues()
+      legacy_times = [] if isinstance(legacy, (str, bytes)) else list(legacy)
+    except Exception:
+      legacy_times = []  # A custom wrapper may omit either optional history or fail to read it.
+    # Keep the legacy failure count and order, omitting invalid timestamps and ignoring all wrapper text.
+    return ['MQTT broker disconnected.'] * len(legacy_times), [
+      _safe_disconnect_timestamp(timestamp) for timestamp in legacy_times
+    ]
 
   def _get_server_address(self):
-    return "{}:{}".format(self._controller.cfg_host, self._controller.cfg_port)
+    """Return a safe broker label for the legacy address field.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    str or None
+      Network or local broker, with candidate number and port when available.
+
+    Examples
+    --------
+    >>> # A network broker can appear as 'network broker 2:1883'.
+    """
+    controller = getattr(self, '_controller', None)  # A wrapper may not have been created yet.
+    if controller is None:
+      return None
+    label = 'local broker' if self._comm_type.startswith('L_') else 'network broker'
+    status = self.get_transport_receive_status() or {}  # Older SDKs have no candidate diagnostics.
+    candidate = status.get('broker_slot')
+    if type(candidate) is int and candidate > 0:
+      label += f' {candidate}'  # Distinguish failover candidates without disclosing their names.
+    port = controller.cfg_port
+    if isinstance(port, str) and len(port) <= 5 and port.isascii() and port.isdecimal():
+      port = int(port)  # Configurations may supply the port as a numeric string.
+    if type(port) is int and 0 < port <= 65535:
+      label += f':{port}'  # Do not pass through arbitrary strings from configuration.
+    return label
+
+  def get_transport_receive_status(self):
+    """Describe receive progress when the SDK exposes MQTT diagnostics.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict or None
+      SDK transport facts with Core's processing boundary, or no snapshot on older SDKs.
+
+    Examples
+    --------
+    >>> # A legacy Core COMMANDCONTROL instance receiving CTRL reports netmon_commit.
+    """
+    getter = getattr(getattr(self, '_controller', None), 'get_receive_diagnostics', None)
+    if not callable(getter):
+      return None  # The observation is optional throughout a mixed-package rollout.
+    snapshot = getter()
+    if not isinstance(snapshot, dict):
+      return None  # A wrapper without active diagnostics can report an unavailable snapshot.
+    status = snapshot.copy()  # Leave the SDK snapshot untouched.
+    if self.receive_disabled:
+      status['processing_stage'] = None
+    elif self.receives_heartbeat_channel:
+      status['processing_stage'] = 'netmon_commit'
+    else:
+      status['processing_stage'] = 'consumer_json'
+    return status
+
+  def _record_receive_processed(self):
+    """Increment SDK processing diagnostics at a Core acceptance boundary.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # Both heartbeat ingress modes call this after the shared successful commit.
+    """
+    record = getattr(getattr(self, '_controller', None), 'record_receive_processed', None)
+    if callable(record):
+      record()  # The SDK keeps this lifetime-scoped across broker reconnections.
 
   # base comm abstract implementations
   def _init(self):
+    """Create the wrapper and declare periodic receive before connecting.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A central broadcast CTRL route expects periodic heartbeat delivery.
+    """
     post_on_message = None
     if hasattr(self, '_post_on_message') and self._comm_type == ct.COMMS.COMMUNICATION_DEFAULT:
       # only if type is default we add "on_message" post-processor
@@ -97,6 +265,15 @@ class MQTTCommThread(BaseCommThread):
       debug_errors=self.cfg_debug_comm_errors,
       connection_name=self.cfg_ee_id,
     )
+    set_periodic = getattr(self._controller, 'set_periodic_receive', None)
+    if callable(set_periodic):
+      channel = transport_config.get(self._recv_channel_name)
+      topic = channel.get(ct.COMMS.TOPIC) if isinstance(channel, dict) else None
+      set_periodic(
+        self.receives_heartbeat_channel  # Follow the effective route, including the legacy crossed roles.
+        and not self._comm_type.startswith('L_')  # A local broker need not have periodic peer traffic.
+        and isinstance(topic, str) and bool(topic) and '{}' not in topic  # A targeted-only route is on demand.
+      )
     self._maybe_reconnect_to_server()
     return
 
@@ -143,7 +320,8 @@ class MQTTCommThread(BaseCommThread):
         max_retries=self.cfg_burst_reconnects
       )
       self.has_server_conn = dct_ret['has_connection']
-      msg = dct_ret['msg']
+      # Wrapper replies from older SDKs may embed broker credentials or exception text.
+      msg = 'MQTT broker connection established.' if self.has_server_conn else 'MQTT broker connection failed.'
       msg_type = dct_ret['msg_type']
       if not self.has_server_conn:
         self._nr_conn_retry_iters += 1
@@ -177,6 +355,20 @@ class MQTTCommThread(BaseCommThread):
     return
 
   def _maybe_reconnect_recv(self):
+    """Maintain legacy receive readiness and report only local subscription admission.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The SDK's separate subscription state reports actual broker confirmation.
+    """
     if self.receive_disabled:
       if not self.has_recv_conn:
         self.has_recv_conn = True
@@ -189,7 +381,11 @@ class MQTTCommThread(BaseCommThread):
     if self.has_server_conn and not self.has_recv_conn:
       dct_ret = self._controller.subscribe()
       self.has_recv_conn = dct_ret['has_connection']
-      msg = dct_ret['msg']
+      # Local API success is not a SUBACK. Older SDKs can also return raw topic text.
+      msg = (
+        'MQTT subscription request accepted locally.' if self.has_recv_conn
+        else 'MQTT subscription request failed.'
+      )
       msg_type = dct_ret['msg_type']
       if not self.has_recv_conn:
         self._total_conn_fails += 1
@@ -201,14 +397,7 @@ class MQTTCommThread(BaseCommThread):
         msg=msg
       )
 
-      topic_name = None
-      if self._controller.get_recv_channel_def() is not None:
-        topic_name = self._controller.get_recv_channel_def()['TOPIC']
-
-      if self.has_recv_conn:
-        self.P("Subscribing succeeded to topic '{}'".format(topic_name), color='g')
-      else:
-        self.P("Subscribing failed to topic '{}'".format(topic_name), color='r')
+      self.P(msg, color='g' if self.has_recv_conn else 'r')
     # endif
     return
 
@@ -221,9 +410,21 @@ class MQTTCommThread(BaseCommThread):
     return
 
   def _release(self):
-    dct_ret = self._controller.release()
-    for msg in dct_ret['msgs']:
-      self.P(msg)
+    """Release the wrapper and clear communicator connection flags.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The communicator invokes release when its loop stops.
+    """
+    self._controller.release()  # The wrapper owns release logging. Its returned text may contain raw errors.
 
     self.has_send_conn = False
     self.has_recv_conn = False

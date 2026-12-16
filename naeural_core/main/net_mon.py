@@ -847,7 +847,6 @@ class NetworkMonitor(DecentrAIObject):
     if sampled is None:
       data.pop(CAPACITY_SAMPLED_AT, None)  # Only valid authenticated epochs participate in duplicate detection.
 
-    __eeid = data.get(ct.EE_ID, MISSING_ID)
     __addr_no_prefix = self.__remove_address_prefix(addr) 
     
     # we remove any extra bloaded info from the HB inside the network monitor
@@ -857,7 +856,7 @@ class NetworkMonitor(DecentrAIObject):
 
     with self.log.managed_lock_resource(NETMON_MUTEX):
       if __addr_no_prefix not in self.__network_heartbeats:
-        self.P("Box alive: {}:{}.".format(addr, __eeid), color='y')
+        self.P('First heartbeat observed for a new node.', color='y')  # Wire identity labels can contain arbitrary input.
         self.__network_heartbeats[__addr_no_prefix] = deque(maxlen=self.HB_HISTORY)
       #endif
       hb_deque = self.__network_heartbeats[__addr_no_prefix]

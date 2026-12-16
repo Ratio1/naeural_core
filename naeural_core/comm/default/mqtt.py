@@ -4,6 +4,8 @@ TODO:
    - here just a simple inherited class with init and _CONFIG should reside
   
 """
+from datetime import datetime
+
 from naeural_core.comm import MQTTWrapper
 from naeural_core import constants as ct
 from naeural_core.comm.base import BaseCommThread
@@ -21,6 +23,33 @@ _CONFIG = {
 
   "QOS": 2
 }
+
+
+def _safe_disconnect_timestamp(value):
+  """Accept the timestamp format shared by the SDK disconnect histories.
+
+  Parameters
+  ----------
+  value : object
+    Candidate SDK history key.
+
+  Returns
+  -------
+  str or None
+    The original second-resolution timestamp if valid.
+
+  Examples
+  --------
+  >>> _safe_disconnect_timestamp('2026-12-16 09:00:01')
+  '2026-12-16 09:00:01'
+  """
+  if type(value) is not str or len(value) != 19:
+    return None
+  try:
+    parsed = datetime.fromisoformat(value)
+  except ValueError:
+    return None  # Reject impossible calendar dates as well as arbitrary strings.
+  return value if parsed.isoformat(sep=' ', timespec='seconds') == value else None
 
 
 class MQTTCommThread(BaseCommThread):
@@ -85,8 +114,43 @@ class MQTTCommThread(BaseCommThread):
     >>> # The legacy error report uses these messages in COMM_STATS.
     """
     controller = getattr(self, '_controller', None)  # Status can be read during startup or shutdown.
-    err_times = list(controller.get_connection_issues()) if controller is not None else []
-    return ['MQTT broker disconnected.'] * len(err_times), err_times  # Do not forward wrapper text.
+    if controller is None:
+      return [], []
+    try:
+      # Use the typed history alone so a disconnect cannot race a separate timestamp lookup.
+      history = controller.get_connection_issue_details()
+    except Exception:
+      history = None
+    if type(history) is dict:
+      errors, times = [], []
+      reasons = {'graceful': ' gracefully', 'unexpected': ' unexpectedly', 'unknown': ''}
+      for timestamp, entry in history.items():
+        if _safe_disconnect_timestamp(timestamp) is None or type(entry) is not dict:
+          break
+        if entry.keys() != {'kind', 'code'}:
+          break
+        kind, code = entry['kind'], entry['code']
+        if type(kind) is not str or kind not in reasons:
+          break
+        if code is not None and (type(code) is not int or not 0 <= code <= 255):
+          break
+        if (kind == 'graceful' and code not in (0, None)) or (kind == 'unexpected' and code == 0):
+          break  # The callback outcome and a supplied code must agree.
+        suffix = '' if code is None else f' (code={code})'
+        errors.append(f'MQTT broker disconnected{reasons[kind]}{suffix}.')
+        times.append(timestamp)
+      else:
+        return errors, times  # The entire snapshot was valid, including an empty history.
+
+    try:
+      legacy = controller.get_connection_issues()
+      legacy_times = [] if isinstance(legacy, (str, bytes)) else list(legacy)
+    except Exception:
+      legacy_times = []  # A custom wrapper may omit either optional history or fail to read it.
+    # Keep the legacy failure count and order, omitting invalid timestamps and ignoring all wrapper text.
+    return ['MQTT broker disconnected.'] * len(legacy_times), [
+      _safe_disconnect_timestamp(timestamp) for timestamp in legacy_times
+    ]
 
   def _get_server_address(self):
     """Return a safe broker label for the legacy address field.

@@ -6,6 +6,7 @@ import numpy as np
 import uuid
 
 from copy import deepcopy
+from itertools import islice
 from time import perf_counter, time
 
 
@@ -100,6 +101,48 @@ _CONFIG = {
     },
   }
 }
+
+
+class _PublishTargetResolutionError(Exception):
+  """Identify a publish destination resolution failure.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> # The publish wrapper can report this stage without rendering the cause.
+  """
+
+
+class _PublishTargets(list):
+  """Keep destinations and their known positions in the original request.
+
+  Parameters
+  ----------
+  targets : iterable, optional
+    Effective destinations for the transport.
+  positions : dict, optional
+    Known one-based positions keyed by effective destination.
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> _PublishTargets()
+  []
+  """
+
+  def __init__(self, targets=(), positions=None):
+    super().__init__(targets)
+    self.positions = {} if positions is None else positions
 
 
 class BaseCommThread(
@@ -603,17 +646,24 @@ class BaseCommThread(
       send_targets = [send_to]
 
     normalized_targets = []
-    for target in send_targets:
+    positions = {}
+    ordered = isinstance(send_to, (str, list, tuple))  # A set has no original recipient order.
+    for position, target in enumerate(send_targets, start=1):
       normalized_target = target
       if isinstance(target, str) and self.bc_engine is not None:
         normalized_target = self.bc_engine.maybe_add_prefix(target)
       if normalized_target is not None:
         normalized_targets.append(normalized_target)
+        if ordered and type(normalized_target) is str:
+          if isinstance(send_to, _PublishTargets):
+            position = send_to.positions.get(target) if type(target) is str else None
+          if position is not None:
+            positions.setdefault(normalized_target, position)  # Match first-seen deduplication below.
 
     if len(normalized_targets) == 0:
       return [None]
     # Preserve first-seen destination order while removing duplicates.
-    return list(dict.fromkeys(normalized_targets))
+    return _PublishTargets(dict.fromkeys(normalized_targets), positions)
 
   def __disable_addressed_payload_sends(self):
     """Return whether addressed payload fanout is disabled locally.
@@ -739,13 +789,22 @@ class BaseCommThread(
     -------
     dict
       Aggregate publish result with attempted targets, successful targets,
-      failed targets, failed error strings, and the total published byte count.
+      failed targets (with any known original positions), private failure details,
+      and the total published byte count.
+
+    Examples
+    --------
+    >>> # The comm loop keeps only the failed destinations when retrying.
     """
-    targets = self._resolve_publish_targets(data=data, send_to=send_to)
+    try:
+      targets = self._resolve_publish_targets(data=data, send_to=send_to)
+    except Exception as exc:
+      raise _PublishTargetResolutionError() from exc  # Preserve the cause without rendering it.
+    failed_targets = _PublishTargets()
     result = {
       'attempted_targets': targets,
       'successful_targets': [],
-      'failed_targets': [],
+      'failed_targets': failed_targets,
       'published_bytes': 0,
       'failed_errors': [],
     }
@@ -755,8 +814,15 @@ class BaseCommThread(
         self._send(message, send_to=target)
         result['successful_targets'].append(target)
       except Exception as exc:
-        result['failed_targets'].append(target)
-        result['failed_errors'].append(str(exc))
+        failed_targets.append(target)  # Keep the existing retry subset regardless of diagnostic metadata.
+        if isinstance(targets, _PublishTargets) and type(target) is str:
+          position = targets.positions.get(target)
+          if position is not None:
+            failed_targets.positions[target] = position
+        try:
+          result['failed_errors'].append(str(exc))  # Retain this private result for protected callers.
+        except Exception:
+          result['failed_errors'].append('Transport handoff failed.')
 
     result['published_bytes'] = len(message) * len(result['successful_targets'])
     return result
@@ -1164,20 +1230,23 @@ class BaseCommThread(
     is_ok = 0
     self._last_send_retry_targets = None
     self._last_send_outcome = 'preparing'
+    stage = 'pre-sign diagnostics'
     try:
       # next step will add the signature, hash, addr and also cleanup the payload
       self.maybe_debug_save_message_stage(
         data=data,
         stage='pre_sign'
       )
+      stage = 'signing'
       signed_data = self.__sign(data)
-      # transform to json
+      stage = 'post-sign diagnostics'
       self.maybe_debug_save_message_stage(
         data=signed_data,
         stage='post_sign_pre_jsonify'
       )
+      stage = 'serialization'
       message = self._jsonify(signed_data)
-      # now use custom send
+      stage = 'debug revalidation'
       if self.cfg_debug_log_payloads_revalidate:
         # debug area for revalidation
         msg_id = signed_data.get(ct.PAYLOAD_DATA.EE_MESSAGE_ID)
@@ -1199,23 +1268,33 @@ class BaseCommThread(
         #endif not valid         
       #endif debug area for revalidate
       
-      # now check the message size
-      if self._check_send_message(message): 
+      stage = 'size validation'
+      if self._check_send_message(message):
+        stage = 'transport publish'
         publish_result = self._publish_serialized_message(message=message, data=signed_data, send_to=send_to)
+        stage = 'publish reporting'
         published_bytes = publish_result['published_bytes']
         if published_bytes > 0 and self.cfg_debug_log_payloads:
           self.payload_debugger(message)
         if published_bytes > 0:
           self.add_outgoing(published_bytes)
           self._last_activity = time()
-        if len(publish_result['failed_targets']) > 0:
+        failed_targets = publish_result['failed_targets']
+        if failed_targets:
           self._last_send_outcome = 'retry_pending'
-          self._last_send_retry_targets = list(publish_result['failed_targets'])
           self.has_send_conn = False
-          msg = "Transport publish failed for {} of {} targets.".format(
-            len(publish_result['failed_targets']),  # Targets and transport errors can include raw broker metadata.
-            len(publish_result['attempted_targets']),
+          msg = "Transport publish failed for {} of {} targets at transport handoff.".format(
+            len(failed_targets), len(publish_result['attempted_targets']),
           )
+          if isinstance(failed_targets, _PublishTargets):
+            self._last_send_retry_targets = failed_targets  # Keep original positions across retries.
+            positions = list(islice(failed_targets.positions.values(), 4))  # Keep the notice bounded.
+            if positions:
+              shown = ', '.join(map(str, positions))
+              suffix = ', ...' if len(failed_targets) > len(positions) else ''
+              msg += f' Original target positions: {shown}{suffix}.'
+          else:
+            self._last_send_retry_targets = list(failed_targets)  # Preserve custom publisher results.
           self.P(msg, color='r')
           self._create_notification(
             notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
@@ -1234,10 +1313,12 @@ class BaseCommThread(
         )
         self._last_send_outcome = 'terminal_dropped_oversize'
         is_ok = 1 # we return 1 to signal that the message was dropped and should not be preserved
-    except Exception:
+    except Exception as exc:
       self._last_send_outcome = 'retry_pending'
       self.has_send_conn = False
-      msg = 'Message preparation or transport publish failed.'  # Avoid payload fields and arbitrary exception text.
+      if stage == 'transport publish' and type(exc) is _PublishTargetResolutionError:
+        stage = 'destination resolution'
+      msg = f'Message {stage} failed.'  # Only the fixed local stage is safe to report.
       self.P(msg, color='r')
       self._create_notification(
         notif=ct.STATUS_TYPE.STATUS_EXCEPTION,
@@ -1385,6 +1466,40 @@ class BaseCommThread(
     return already_received
     
 
+  def _report_generic_receive_rejection(self, reason):
+    """Summarize repeated generic receive rejections at most once a minute per reason.
+
+    Parameters
+    ----------
+    reason : str
+      Fixed category selected at the point where a message was rejected.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An invalid JSON envelope produces a warning with its category and count.
+    """
+    if self.receives_heartbeat_channel:
+      return  # CTRL ingress owns its own rejection counters.
+    pending = getattr(self, '_generic_receive_rejections', None)
+    if pending is None:
+      pending = self._generic_receive_rejections = {}  # Only the fixed rejection categories are keys.
+    previous, repeats = pending.get(reason, (None, 0))
+    now = perf_counter()
+    count = min(repeats + 1, 10000)  # Bound the counter under continuous rejection.
+    if previous is not None and now - previous < 60:
+      pending[reason] = (previous, count)
+      return
+    pending[reason] = (now, 0)
+    display_count = '10000+' if count == 10000 else str(count)
+    try:
+      self.P(f'Message rejected: {reason} ({display_count} since last report).', color='y')
+    except Exception:
+      pass  # A logging failure must not change the receive sentinel or drain behavior.
+
   def get_message(self):
     """Return the next successfully parsed, nonduplicate object to its consumer.
 
@@ -1401,20 +1516,22 @@ class BaseCommThread(
     --------
     >>> # The command consumer still validates authorization after this stage.
     """
-    json_msg = None
-    if len(self._recv_buff) > 0:
-      str_msg = self._recv_buff.popleft()
-      incoming_len = len(str_msg)
-      self.add_incoming(incoming_len)
-      try:
-        json_msg = json.loads(str_msg)
-        self._last_activity = time()
-      except Exception:
-        return None  # Broker delivery is observable without logging the rejected wire content.
-      #endif json_msg
-    #endif len
-    if not isinstance(json_msg, dict) or self.already_received(json_msg):
-      return None  # Only JSON objects can be consumed as message envelopes.
+    if len(self._recv_buff) == 0:
+      return None  # An idle poll is not a rejected envelope.
+    str_msg = self._recv_buff.popleft()
+    self.add_incoming(len(str_msg))
+    try:
+      json_msg = json.loads(str_msg)
+      self._last_activity = time()
+    except Exception:
+      self._report_generic_receive_rejection('invalid JSON')
+      return None
+    if not isinstance(json_msg, dict):
+      self._report_generic_receive_rejection('non-object envelope')
+      return None
+    if self.already_received(json_msg):
+      self._report_generic_receive_rejection('duplicate')
+      return None
     if not self.receives_heartbeat_channel:
       self._record_receive_processed()  # Generic handoff precedes command validation or execution.
     return json_msg
@@ -1839,8 +1956,8 @@ class BaseCommThread(
         ct.COMMS.COMM_SEND_MESSAGE.K_ACTION: command.pop(ct.COMMS.COMM_SEND_MESSAGE.K_ACTION),
         ct.COMMS.COMM_SEND_MESSAGE.K_PAYLOAD: command.pop(ct.COMMS.COMM_SEND_MESSAGE.K_PAYLOAD),
       }
-    except Exception as exc:
-      self.P("Failed to prepare command {}:\n{}".format(exc, self.json_dumps(command, indent=3)), color='r')
+    except Exception:
+      self.P('Command fields could not be prepared.', color='r')  # Avoid disclosing command contents.
       return None
 
     # The action and the payload as one JSON text: the part of a command that is encrypted.

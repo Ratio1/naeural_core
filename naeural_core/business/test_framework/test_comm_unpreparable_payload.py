@@ -286,9 +286,20 @@ class TestUnpreparablePayload(unittest.TestCase):
                          (["ok"], 1, True))
 
   def test_the_command_loop_drops_a_command_it_cannot_prepare_and_sends_the_next(self):
-    """In the command-and-control loop, a command whose preparation raises is dropped with one red line that names
-    its action, its receiver and the error (not its payload) and is accounted as discarded; the command queued behind
-    it is sent."""
+    """Report the failed preparation stage, account for the discard and send the following command.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # The red line gives a fixed reason and contains no command or recipient data.
+    """
     # The loop on the stub comm thread.
     comm = type("Comm", (_CommandControlCommMixin, _CommandComm), {})()
     # The loop's sleeps (its pace, and 5 s after an error) made instant.
@@ -297,11 +308,9 @@ class TestUnpreparablePayload(unittest.TestCase):
       comm._run_thread_command_and_control()
     # The red lines about the dropped command.
     dropped = [msg for msg, color in comm.logged if color == "r" and "cannot be prepared" in msg]
-    # The good command sent once, the bad one discarded then the good one handed over; one red line naming the action,
-    # the receiver and the error, and not the payload.
-    self.assertEqual((comm.sent, comm.finished, len(dropped), any(
-      "UPDATE_CONFIG" in msg and "<0xai_peer>" in msg and "surrogates not allowed" in msg and "NAME" not in msg
-      for msg in dropped)), ([GOOD_COMMAND], ["discard", "handoff"], 1, True))
+    # Preserve the discard and handoff outcomes while replacing the sensitive error line.
+    self.assertEqual((comm.sent, comm.finished, dropped),
+                     ([GOOD_COMMAND], ["discard", "handoff"], ['Dropped command that cannot be prepared.']))
 
 
 if __name__ == "__main__":

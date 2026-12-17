@@ -12,6 +12,8 @@ from ratio1.const.environment import ENVIRONMENT
 
 
 DAUTH_CREDENTIALS_KEY = "_runtime_dauth_credentials"
+_MQTT_SIGNING_KEY = "EE_MQTT_JWT_KEY"
+_PRIVATE_KEYS = dAuth.DAUTH_CREDENTIAL_ENV_KEYS | {_MQTT_SIGNING_KEY}  # Capture local provisioning even on an older SDK.
 _TUNNEL_PREFIX = "EE_CLOUDFLARE_TOKEN_"
 MQTT_PASSWORD_REF = "$EE_MQTT"
 GIT_TOKEN_REF = "$EE_GITVER"
@@ -158,7 +160,9 @@ class RuntimeDauthCredentials:
 
   def __init__(self):
     # Move only the known stock credentials out of the node's inherited environment.
-    self.__local = {key: os.environ.pop(key) for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS if key in os.environ}
+    self.__local = {key: os.environ.pop(key) for key in _PRIVATE_KEYS if key in os.environ}
+    if self.__local.get(_MQTT_SIGNING_KEY) == "null":
+      self.__local.pop(_MQTT_SIGNING_KEY)  # The missing-key sentinel is not a credential to redact.
     self.__local_mqtt = {key: os.getenv(key) for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)}
     self.__latest = None  # No oracle has replaced local bootstrap inputs yet.
     self.__refresh_lock = Lock()  # A concurrent replacement must retire each preceding generation once.
@@ -216,9 +220,11 @@ class RuntimeDauthCredentials:
     # Replace the snapshot in one assignment so re-serving and restart readers see one generation.
     credentials = {
       key: value for key, value in verified_grants.items()
-      if key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS and isinstance(value, str) and value.strip()
-      and (supervisor or not key.startswith(_TUNNEL_PREFIX))
+      if key in _PRIVATE_KEYS and isinstance(value, str) and value.strip()
+      and (supervisor or (key != _MQTT_SIGNING_KEY and not key.startswith(_TUNNEL_PREFIX)))
     }
+    if credentials.get(_MQTT_SIGNING_KEY) == "null":
+      credentials.pop(_MQTT_SIGNING_KEY)  # Only an actual issuer key belongs to a grant generation.
     broker = _mqtt_assignment(verified_grants)  # Validate even when no transport has been constructed yet.
     with self.__refresh_lock:
       previous, assigned = self.__latest or (self.__local, None)
@@ -226,7 +232,8 @@ class RuntimeDauthCredentials:
       if broker is None:
         # A healthy prior broker can coexist with freshly authorized independent credentials from this reply.
         updated = {key: value for key, value in credentials.items() if key != ENVIRONMENT.EE_MQTT
-                   and (assigned or previous.get(key) == value)}
+                   and (assigned or previous.get(key) == value)
+                   and (key != _MQTT_SIGNING_KEY or previous.get(key) == value)}  # Never take a new signer from a partial reply.
         if ENVIRONMENT.EE_MQTT in previous:
           updated[ENVIRONMENT.EE_MQTT] = previous[ENVIRONMENT.EE_MQTT]  # The old broker still owns this password.
         self.__remember_retired(previous, updated, local_updater)
@@ -238,7 +245,7 @@ class RuntimeDauthCredentials:
       self.__remember_retired(previous, credentials, local_updater)
       self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
       self.__local = local_updater  # The remaining bootstrap values can be matched through fingerprints alone.
-    settings = {key: value for key, value in verified_grants.items() if key not in dAuth.DAUTH_CREDENTIAL_ENV_KEYS}
+    settings = {key: value for key, value in verified_grants.items() if key not in _PRIVATE_KEYS}  # Keep private grants scoped.
     if broker:
       # Strict config replacement and old environment readers must see the same identity as the holder.
       settings.update({key: broker[key] for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)})

@@ -547,9 +547,13 @@ class Orchestrator(DecentrAIObject,
     username = settings.get(ENVIRONMENT.EE_MQTT_USER)
     if not username or not username.startswith('0xai_') or username != self.e2_address:
       return  # A shared static user or unrelated login never installs a renewal source.
+    sdk_mqtt_login = getattr(self.blockchain_manager, '_request_mqtt_login', None)
 
     def request_token():
-      """Read the same node's replacement password from a single verified reply.
+      """Read the same node's replacement login from a single verified reply.
+
+      Use the shared SDK result when supported so its login slot can report a
+      safe failure reason. Preserve the legacy callback for older SDKs.
 
       Parameters
       ----------
@@ -557,13 +561,16 @@ class Orchestrator(DecentrAIObject,
 
       Returns
       -------
-      str or None
-        Candidate token for the MQTT wrapper to validate before caching it.
+      tuple, str or None
+        The SDK's verified pair and failure class, or the legacy token from
+        the expected user. The MQTT wrapper validates either form before use.
 
       Examples
       --------
       >>> # A server returning a shared login cannot replace the node's token.
       """
+      if callable(sdk_mqtt_login):
+        return sdk_mqtt_login(sender_alias=self.cfg_eeid)  # Keep bounded requests and reason logging in the SDK.
       reply = self.blockchain_manager.dauth_autocomplete(
         add_env=False, max_tries=1, request_timeout=(10, 60), mqtt_renewal=True, sender_alias=self.cfg_eeid,
       )

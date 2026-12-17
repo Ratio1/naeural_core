@@ -270,6 +270,44 @@ class TestStartupDauth(unittest.TestCase):
       self.assertEqual(dict(os.environ), original_env)
       self.assertEqual(holder.get("EE_MQTT"), "initial")
 
+  def test_node_mqtt_login_uses_shared_sdk_renewal_helper(self):
+    """Keep the SDK's verified renewal result and preserve startup scope.
+
+    The callback carries safe failure information to the login slot, which owns retries
+    and logging. Bootstrap settings never come from the renewal result.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # A network failure reaches the SDK slot without a fallback HTTP request.
+    """
+    username = "0xai_" + "aZ-_" * 11
+    bootstrap = {"EE_MQTT_USER": username, "EE_MQTT_HOST": "broker", "EE_MQTT_PORT": 8883,
+                 "EE_MQTT_HOSTS": ["alternate"], "EE_MQTT_SECURED": True}
+    renewed = ({"EE_MQTT_USER": username, "EE_MQTT": "candidate"}, None)
+    refused = (None, "no_usable_grant")
+    engine = SimpleNamespace(_request_mqtt_login=mock.Mock(side_effect=[refused, renewed]),
+                             dauth_autocomplete=mock.Mock(side_effect=AssertionError("legacy request used")))
+    orchestrator = SimpleNamespace(e2_address=username, blockchain_manager=engine, cfg_eeid="node-1")
+    register = mock.Mock()
+    Orchestrator._register_node_mqtt_login(orchestrator, register, bootstrap, "initial")
+    granted_user, token, source, hosts, port, tls = register.call_args.args
+    # Maintain the accepted broker assignment and use the exact owning engine for SDK reuse.
+    self.assertEqual((granted_user, token, hosts, port, tls), (username, "initial", ["broker", "alternate"], 8883, True))
+    self.assertIs(register.call_args.kwargs["owner_engine"], engine)
+    self.assertEqual(register.call_args.kwargs["broker_grant"], {**bootstrap, "EE_MQTT": "initial"})
+    self.assertIs(source(), refused)
+    self.assertIs(source(), renewed)
+    self.assertEqual(engine._request_mqtt_login.call_args_list, [mock.call(sender_alias="node-1")] * 2)
+    engine.dauth_autocomplete.assert_not_called()
+
 
 class TestStartupDauthBackoff(unittest.TestCase):
   """The pause after a round that brought no variables grows from round to round, and a stop request ends it."""

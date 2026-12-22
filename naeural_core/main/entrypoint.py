@@ -577,11 +577,13 @@ def main(additional_packages: list = None):
   
   CONFIG_FILE = 'config_startup'
   is_docker = str(os.environ.get('AINODE_DOCKER')).lower() in ["yes", "true"]
+  private_startup = getattr(ct, 'PRIVATE_STARTUP_CREDENTIALS', False) is True
+  dotenv = None
   if not is_docker:
-    load_dotenv()
+    dotenv = load_dotenv(load_env=False) if private_startup else load_dotenv()  # Legacy loading still updates its environment.
 
   # Enable private provisioning only with Edge's matching issuer and tunnel integrations.
-  dauth_credentials = RuntimeDauthCredentials() if hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS') else None
+  dauth_credentials = RuntimeDauthCredentials(private_startup=private_startup, dotenv=dotenv) if hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS') else None
       
   config_file = get_config(config_fn=CONFIG_FILE)
   hostname = running_with_hostname(config_file)
@@ -601,7 +603,7 @@ def main(additional_packages: list = None):
     config_file=config_file,
     max_lines=1000, 
     TF_KERAS=False,
-    deferred_env_keys=ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS if dauth_credentials is not None else (),
+    deferred_env_keys=dauth_credentials.deferred_env_keys if dauth_credentials is not None else (),
   )
   
   if l.no_folders_no_save:

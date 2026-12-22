@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin
 from naeural_core.business.base.web_app.base_web_app_plugin import BaseWebAppPlugin
 from naeural_core.config.runtime_dauth_credentials import (
-  DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, dauth_redaction_values, node_mqtt_parameters,
+  DAUTH_CREDENTIALS_KEY, STARTUP_CREDENTIAL_ENV_NAMES, RuntimeDauthCredentials,
+  dauth_redaction_values, get_node_local_credential, node_mqtt_parameters, resolve_minio_credential_refs,
 )
 from naeural_core.serving.base.base_serving_process import ModelServingProcess
 from naeural_core.utils.process_credentials import (
@@ -44,6 +45,70 @@ def _mqtt_grant(password, **values):
 
 class TestRuntimeDauthCredentials(unittest.TestCase):
   """Check credential custody across local bootstrap and new grant generations."""
+
+  def test_all_startup_credentials_move_without_extending_dauth_grants(self):
+    """Exercise the SDK-backed Core path with local, retired and granted values.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_all_startup_credentials_move_without_extending_dauth_grants').run()  # doctest: +SKIP
+    """
+    oracle = 'EE_ORACLE_R1FS_SECRET'
+    env = {name: 'synthetic-' + name for name in STARTUP_CREDENTIAL_ENV_NAMES - {oracle}}
+    env.update(live_marker='preserved', INFERENCE_API_TOKEN='synthetic-inference-a, synthetic-inference-b',
+               EE_NGROK_AUTH_TOKEN='', ee_hf_token='synthetic-unused-case')
+    dotenv = {'EE_HF_TOKEN': 'synthetic-dotenv', oracle: 'synthetic-oracle', 'FILE_MARKER': 'preserved'}
+    with patch.dict(os.environ, env, clear=True), patch('ratio1.bc.base.BaseBlockEngine.capture_startup_oracle_secret') as capture:
+      runtime = RuntimeDauthCredentials(private_startup=True, dotenv=dotenv)
+      shmem = {DAUTH_CREDENTIALS_KEY: runtime}
+      self.assertEqual(capture.call_args.kwargs['dotenv_value'], dotenv[oracle])  # Oracle custody goes directly to SDK.
+      self.assertEqual(dict(os.environ), {'live_marker': 'preserved', 'FILE_MARKER': 'preserved'})
+      self.assertEqual(get_node_local_credential(shmem, 'EE_HF_TOKEN'), dotenv['EE_HF_TOKEN'])
+      self.assertEqual(get_node_local_credential(shmem, 'EE_NGROK_AUTH_TOKEN', 'default'), '')
+      self.assertIsNone(get_node_local_credential(shmem, oracle))
+      self.assertIsNone(get_node_local_credential(shmem, 'EE_MQTT'))
+      self.assertIsNone(runtime.get('EE_HF_TOKEN'))  # Local service accounts never become grants.
+      settings = runtime.accept(_mqtt_grant('synthetic-rotated-mqtt', EE_HF_TOKEN='synthetic-unexpected-remote'))
+      self.assertNotIn('EE_HF_TOKEN', settings)  # A signed extra cannot re-export or change the local value.
+      self.assertEqual(get_node_local_credential(shmem, 'EE_HF_TOKEN'), dotenv['EE_HF_TOKEN'])
+      self.assertEqual(runtime.get('EE_MQTT'), 'synthetic-rotated-mqtt')
+      aliases = {'COPY_A': env['EE_HF_TOKEN'], 'COPY_B': env['ee_hf_token'], 'COPY_C': 'synthetic-inference-b'}
+      self.assertEqual(child_environment(aliases, extra_values=runtime.redaction_values()), {})
+
+  def test_scoped_serving_and_minio_references(self):
+    """Verify worker access and storage-only expansion of exact references.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_scoped_serving_and_minio_references').run()  # doctest: +SKIP
+    """
+    worker = SimpleNamespace(STARTUP_CREDENTIAL_NAMES=('EE_HF_TOKEN',),
+                             _startup_local_credentials={'EE_HF_TOKEN': 'synthetic-worker'})
+    lookup = MethodType(ModelServingProcess.get_node_local_credential, worker)
+    self.assertEqual(lookup('EE_HF_TOKEN'), 'synthetic-worker')
+    self.assertIsNone(lookup('EE_MQTT'))
+    config = {'ACCESS_KEY': '$EE_MINIO_ACCESS_KEY', 'SECRET_KEY': '$EE_MINIO_MONITOR_SECRET_KEY',
+              'endpoint': 'storage.invalid'}
+    resolved = resolve_minio_credential_refs(config, {'EE_MINIO_ACCESS_KEY': 'synthetic-storage'}.get)
+    self.assertEqual(config['ACCESS_KEY'], '$EE_MINIO_ACCESS_KEY')  # Shared config preserves the reference.
+    self.assertEqual(resolved['ACCESS_KEY'], 'synthetic-storage')
+    self.assertEqual(resolved['SECRET_KEY'], config['SECRET_KEY'])  # Monitor authority stays separate.
 
   def test_refresh_replaces_remote_grants_with_only_optional_git_fallback(self):
     """A fresh worker role clears oracle grants, including locally provisioned fallback."""

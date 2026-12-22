@@ -3,6 +3,7 @@ import ngrok
 import asyncio
 
 from naeural_core.business.mixins_base.tunnel_engine_mixin import _TunnelEngineMixin
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 
 __VER__ = '0.0.0.0'
 
@@ -100,7 +101,9 @@ class _NgrokMixinPlugin(_TunnelEngineMixin):
       #  processes. For the moment this is done only if the ngrok is started through
       #  CLI commands.
       configured_ng_token = self.get_tunnel_engine_parameters()["NGROK_AUTH_TOKEN"]
-      environment_ng_token = self.os_environ.get(_NgrokMixinPlugin.NgrokCT.NG_TOKEN, None)
+      environment_ng_token = get_node_local_credential(
+        getattr(self, 'global_shmem', None), _NgrokMixinPlugin.NgrokCT.NG_TOKEN, environment=self.os_environ,
+      )  # Use the node's private provisioned token with the existing standalone fallback.
       if self.cfg_debug_web_app:
         self.P(f"Ngrok credential configured: {configured_ng_token is not None}. "
                f"Local environment credential available: {environment_ng_token is not None}.")

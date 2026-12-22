@@ -760,6 +760,10 @@ class _CredentialOutputStream:
     return ''.join(parts)
 
 
+# The Edge Docker log stream uses the same incremental masking as Core subprocess pipes.
+CredentialOutputStream = _CredentialOutputStream
+
+
 def read_credential_output(reader, credentials, final=False):
   """Drain and redact a child's stdout or stderr before forwarding it.
 

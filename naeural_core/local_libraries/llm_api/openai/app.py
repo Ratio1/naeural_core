@@ -6,13 +6,38 @@ import traceback
 _FOLDER = './personas'
 
 DIRECT_USER = 'direct-user'
+_ENV_DEFAULT = object()  # Standalone callers keep the legacy environment fallback.
 
 class OpenAIApp(object):
-  def __init__(self, persona, user=None, log=None, persona_location=None):
+  def __init__(self, persona, user=None, log=None, persona_location=None, *, api_key=_ENV_DEFAULT):
+    """Create a chat client with a persona and its local fallback credential.
+
+    Parameters
+    ----------
+    persona : str
+      Persona configuration name.
+    user : str, optional
+      Chat session user.
+    log : object, optional
+      Existing logger parameter.
+    persona_location : str, optional
+      Directory where persona settings are read.
+    api_key : str or None, optional
+      Node-provisioned fallback. Standalone callers can omit it to use the environment.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> app = OpenAIApp(persona='codegen', api_key='synthetic-key')  # doctest: +SKIP
+    """
     assert isinstance(persona, str), "`Persona` must be a string"
     if persona_location is None:
       persona_location = _FOLDER
     self.__persona_location = persona_location
+    self.__api_key = api_key  # A persona's own explicitly configured value still takes precedence.
     self.log = None
     self.data = {}
     self.persona = persona.lower()
@@ -153,6 +178,23 @@ class OpenAIApp(object):
 
 
   def load_persona(self, persona=None, user=DIRECT_USER):
+    """Load persona settings and choose its own key or the local service key.
+
+    Parameters
+    ----------
+    persona : str, optional
+      Persona file name, defaulting to the current persona.
+    user : str, optional
+      Session user used when initializing the chat state.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> app.load_persona('codegen')  # doctest: +SKIP
+    """
     if persona is None:
       persona = self.persona
     found = False
@@ -173,7 +215,9 @@ class OpenAIApp(object):
     
     self._key = _data['api_key']
     if self._key is None:
-      self._key = os.environ['EE_OPENAI']
+      self._key = os.environ['EE_OPENAI'] if self.__api_key is _ENV_DEFAULT else self.__api_key
+      if self._key is None:
+        raise KeyError('EE_OPENAI')  # Retain the missing-key failure before attempting an API request.
     self._init = _data.get('init')
     self._url = _data['url']
     self._model = _data['model']

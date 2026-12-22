@@ -18,7 +18,7 @@ from naeural_core import Logger
 from naeural_core.manager import Manager
 from naeural_core.config.mixins import _ConfigManagerCheckMixin
 from naeural_core.config.config_manager_commands import ConfigCommandHandlers
-from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials, node_mqtt_parameters
+from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials, node_mqtt_parameters, resolve_minio_credential_refs
 from naeural_core.business.deployment_lifecycle import DeploymentLifecycle, SERVICE_KEY
 from naeural_core.config.runtime_secret_resolution import (
   overlay_canonical_secret_references,
@@ -690,6 +690,7 @@ class ConfigManager(
       raise Exception(msg)
 
     # A saved copy of the previous default config still has the stock MinIO placeholder mapping.
+    credentials = get_dauth_credentials(self.shmem)
     upload = self.config_app.get(ct.FILE_UPLOAD)
     if isinstance(upload, dict):
       # Preserve strict validation for custom uploaders unless their configuration makes them optional.
@@ -701,19 +702,22 @@ class ConfigManager(
       }
       # The existing default worker config is also optional when loaded from a previous cache.
       optional = upload.get("OPTIONAL", stock_minio) is True
-      if optional and isinstance(uploader, dict) and any(
-        isinstance(value, str) and value.startswith("$EE_") and not os.environ.get(value[1:])
-        for value in uploader.values()
+      available = uploader
+      if isinstance(uploader, dict) and upload.get(ct.TYPE) == 'minio' and credentials is not None and credentials.private_startup_enabled:
+        available = resolve_minio_credential_refs(uploader, credentials.get_local)  # Validate the optional store without exposing it in config.
+      if optional and isinstance(available, dict) and any(
+        (value != uploader[field] and not value)
+        or (isinstance(value, str) and value.startswith("$EE_") and not os.environ.get(value[1:]))
+        for field, value in available.items()
       ):
         # Leave a disabled config for the filesystem manager and strip unresolved uploader-only settings.
         upload.update(ENABLED=False, CONFIG_UPLOADER={})
-    credentials = get_dauth_credentials(self.shmem)
     if credentials is None:
       self.log.replace_secrets(self.config_app, pattern="$EE_", allow_missing=False)
     else:
       # Preserve the shared MQTT reference so only communication consumers receive its value.
       self.log.replace_secrets(self.config_app, pattern="$EE_", allow_missing=False,
-                               deferred_env_keys=ct.BASE_CT.dAuth.DAUTH_CREDENTIAL_ENV_KEYS)
+                               deferred_env_keys=credentials.deferred_env_keys)
       params = (self.cfg_app_communication or {}).get("PARAMS", {})
       node_mqtt_parameters(self.shmem, params)  # Check the canonical broker reference without persisting its value.
 

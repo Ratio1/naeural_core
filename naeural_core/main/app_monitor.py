@@ -15,6 +15,7 @@ from naeural_core.utils.sys_mon import SystemMonitor
 from naeural_core import constants as ct
 
 from naeural_core.main.geoloc import GeoLocator
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 from naeural_core.business.deployment_lifecycle import SERVICE_KEY
 from naeural_core.comm.heartbeat_ingress import CAPACITY_SAMPLED_AT, EXACT_MEMORY_AT
 
@@ -82,9 +83,20 @@ class ApplicationMonitor(DecentrAIObject):
     return
 
   def configure_location(self, evm_network):
-    """
-    Initialize geolocation data based on the provided EVM network.
-    Skip lookup when running on VPN to avoid hitting external services.
+    """Initialize geolocation outside VPN deployments.
+
+    Parameters
+    ----------
+    evm_network : str
+      Network used by the node.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> monitor.configure_location('vpn')  # doctest: +SKIP
     """
     self.locator = None
     self.location_data = {}
@@ -95,7 +107,8 @@ class ApplicationMonitor(DecentrAIObject):
       return
 
     try:
-      self.locator = GeoLocator(logger=self.log)
+      ipinfo_token = get_node_local_credential(getattr(self.owner, '_app_shmem', None), 'IPINFO_TOKEN')
+      self.locator = GeoLocator(logger=self.log, ipinfo_token=ipinfo_token)
       self.location_data = self.locator.get_location_and_datacenter()
       self.P("Location data: {}".format(json.dumps(self.location_data)), color='g')
     except Exception as exc:

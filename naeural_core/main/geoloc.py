@@ -14,12 +14,31 @@ except Exception:
 
 GEOLOC_CACHE_FILENAME = "geoloc_cache.pkl" # Cache filename constant
 CACHE_EXPIRATION_SECONDS = 3 * 24 * 60 * 60  # Cache expiration time: 3 days in seconds
+_ENV_DEFAULT = object()  # Distinguish standalone calls from a node without a configured key.
 
 
 class GeoLocator:
   
-  def __init__(self, logger):
+  def __init__(self, logger, *, ipinfo_token=_ENV_DEFAULT):
+    """Create a geo locator, optionally supplied with the node's IPinfo credential.
+
+    Parameters
+    ----------
+    logger : object
+      Logger used by the locator and its cache.
+    ipinfo_token : str or None, optional
+      Node's local token or None. Standalone callers may omit it.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> locator = GeoLocator(logger, ipinfo_token=None)  # doctest: +SKIP
+    """
     self.logger = logger
+    self._ipinfo_token = ipinfo_token  # Keep the effective credential in the locator only.
     self.DC_MAPPINGS = {
       "amazon": "aws",
       "aws": ["aws", "wc2"],
@@ -445,7 +464,24 @@ class GeoLocator:
       self.P(f"Error saving to cache: {exc}")
 
   def _http_country(self, ip: str, skip_ipapi=False) -> dict:
-    """Try public APIs (ipapi.co first; then ipinfo.io if token provided)."""
+    """Use the cached country or try the configured public geolocation APIs.
+
+    Parameters
+    ----------
+    ip : str
+      Target IP address.
+    skip_ipapi : bool, optional
+      Whether to skip ipapi.co.
+
+    Returns
+    -------
+    dict or None
+      Location fields from the first successful source, or None.
+
+    Examples
+    --------
+    >>> locator._http_country('192.0.2.1', skip_ipapi=True)  # doctest: +SKIP
+    """
     if requests is None:
       return None
     
@@ -481,13 +517,13 @@ class GeoLocator:
 
     try:
       url2 = f"https://ipinfo.io/{ip}/json"
-      token = os.getenv("IPINFO_TOKEN")
+      token = os.getenv('IPINFO_TOKEN') if self._ipinfo_token is _ENV_DEFAULT else self._ipinfo_token
       if token:
         self.P(f"Fetching location data from {url2} with token...")
-        url2 += f"?token={token}"
+        r = requests.get(url2, params={'token': token}, timeout=3)  # Keep the credential separate from diagnostics.
       else:
         self.P(f"Fetching location data from {url2} without token...")
-      r = requests.get(url2, timeout=3)
+        r = requests.get(url2, timeout=3)
       if r.ok:
         data = r.json()
         info = self._parse_ipinfo_location_and_datacenter(data)
@@ -499,7 +535,7 @@ class GeoLocator:
         self._save_to_cache(ip, info)
         return info
     except Exception as exc:
-      self.P(f"Error fetching {url2}: {exc}")
+      self.P(f"Error fetching {url2}: {type(exc).__name__}")  # A Requests exception may contain the query string.
     return None
 
 

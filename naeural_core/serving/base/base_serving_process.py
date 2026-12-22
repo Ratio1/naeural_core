@@ -14,12 +14,14 @@ from ratio1.ipfs import R1FSEngine
 #local dependencies
 from naeural_core import constants as ct
 from naeural_core import Logger
+from naeural_core.config.runtime_dauth_credentials import SERVING_STARTUP_CREDENTIAL_NAMES, resolve_minio_credential_refs
 from naeural_core.local_libraries import _ConfigHandlerMixin
 from naeural_core.serving.mixins_base import (
   _InferenceUtilsMixin,
 )
 from naeural_core.utils.system_shared_memory import NumpySharedMemory, replace_shm_with_ndarray, replace_ndarray_with_shm
 from naeural_core.utils import shm_diagnostics as shm_diag
+from naeural_core.utils.process_credentials import redact_command
 
 # from naeural_core.serving.base.serving_utils import CommEngine
 
@@ -80,6 +82,7 @@ class ModelServingProcess(
   """
 
   CONFIG = _CONFIG
+  STARTUP_CREDENTIAL_NAMES = ()  # Model classes opt in with a static declaration.
   PRIVATE_SERVING_FAILURE_REDACTION = 1
   __metaclass__ = abc.ABCMeta
 
@@ -96,6 +99,7 @@ class ModelServingProcess(
                environment_variables=None,
                npy_shm_kwargs=None,
                comm_method=None,
+               startup_local_credentials=None,
                **kwargs
                ):
     self._done = False
@@ -103,6 +107,7 @@ class ModelServingProcess(
     self.inprocess = inprocess
     self._full_debug = full_debug
     self._environment_variables = environment_variables
+    self._startup_local_credentials = startup_local_credentials  # The selected worker owns these values without updating its environment.
     self.server_name = server_name
     
     # `predict_server_name` initially defaults to actual server and can be overwritten
@@ -213,11 +218,43 @@ class ModelServingProcess(
     # handlers are fully prepared. Falling back to an empty dict preserves the
     # old semantics without forcing those callers through `_setup_config()`.
     kwargs = self.cfg_model_zoo_config if self.ready_cfg_handlers else {}
+    private = getattr(self, '_startup_local_credentials', None)
+    if private is not None:
+      trusted = (self._environment_variables or {}).get(ct.MODEL_ZOO_CONFIG) or {}
+      if all(kwargs.get(field) == trusted.get(field) for field in ('endpoint', 'secure')):
+        kwargs = resolve_minio_credential_refs(kwargs, private.get)  # Keep node storage credentials bound to its destination and transport.
     return self.log.maybe_download_model(
       url=url,
       model_file=fn,
       **kwargs,
     )
+
+  def get_node_local_credential(self, name, default=None):
+    """Resolve one of this model class's declared startup credentials.
+
+    Parameters
+    ----------
+    name : str
+      Exact service credential declared by the serving class.
+    default : object, optional
+      Result when the credential is absent.
+
+    Returns
+    -------
+    str or object
+      Value delivered for this worker, or the default.
+
+    Examples
+    --------
+    >>> worker.get_node_local_credential('EE_HF_TOKEN')  # doctest: +SKIP
+    """
+    if name not in SERVING_STARTUP_CREDENTIAL_NAMES or name not in self.STARTUP_CREDENTIAL_NAMES:
+      return default  # Do not let a caller select additional environment keys.
+    private = getattr(self, '_startup_local_credentials', None)
+    if private is None:
+      return os.environ.get(name, default)  # Legacy and standalone serving keep their usual lookup.
+    value = private.get(name)
+    return default if value is None else value  # A configured empty string is distinct from absence.
 
   def _is_vpn_implementation(self):
     """Return whether the current serving process runs in VPN mode.
@@ -544,7 +581,8 @@ class ModelServingProcess(
       profile with ``REDACT_CONTENT_LOGS`` enabled.
     """
     if not getattr(self, 'cfg_redact_content_logs', False):
-      return traceback.format_exc()
+      values = (getattr(self, '_startup_local_credentials', None) or {}).values()
+      return redact_command(traceback.format_exc(), {}, extra_values=values) if values else traceback.format_exc()
     error_type = re.sub(r'[^A-Za-z0-9_.-]', '_', type(exc).__name__)[:96]
     safe_context = re.sub(r'[^A-Za-z0-9_.-]', '_', str(context))[:32]
     return "Private serving {} failed ({}).".format(safe_context, error_type)

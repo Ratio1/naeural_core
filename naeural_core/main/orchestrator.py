@@ -178,7 +178,9 @@ class Orchestrator(DecentrAIObject,
     # Keep one holder for this node and pass consumers the existing runtime service reference.
     self._app_shmem = {}
     if dauth_credentials is None and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS'):
-      dauth_credentials = RuntimeDauthCredentials()  # Support embedding the new node without the standard launcher.
+      dauth_credentials = RuntimeDauthCredentials(
+        private_startup=getattr(ct, 'PRIVATE_STARTUP_CREDENTIALS', False) is True,
+      )  # Support embedding the new node without the standard launcher.
     if dauth_credentials is not None:
       self._app_shmem[DAUTH_CREDENTIALS_KEY] = dauth_credentials
     self._app_monitor = None

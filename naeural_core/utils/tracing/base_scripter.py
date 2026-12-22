@@ -9,10 +9,6 @@ import numpy as np
 import abc
 
 from naeural_core.local_libraries.nn.th.utils import th_resize_with_pad
-from ratio1 import load_dotenv
-
-
-load_dotenv()
 
 
 class BaseScripter(metaclass=abc.ABCMeta):

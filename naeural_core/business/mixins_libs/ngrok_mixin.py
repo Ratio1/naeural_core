@@ -4,6 +4,7 @@ import asyncio
 
 from naeural_core.business.mixins_base.tunnel_engine_mixin import _TunnelEngineMixin
 from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
+from naeural_core.utils.process_credentials import redact_credential_output
 
 __VER__ = '0.0.0.0'
 
@@ -249,41 +250,74 @@ class _NgrokMixinPlugin(_TunnelEngineMixin):
       return
 
     def maybe_init_tunnel_engine_ngrok(self):
+      """Set up the ngrok API credential before forwarding a tunnel.
+
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> plugin.maybe_init_tunnel_engine_ngrok()  # doctest: +SKIP
+      """
       if self.get_ngrok_use_api() and not self.tunnel_engine_initiated:
         self.tunnel_engine_initiated = True
         ng_token = self.__get_ng_token()
         if ng_token is None:
           self.report_missing_authtoken()
         else:
-          ngrok.set_auth_token(ng_token)
+          try:
+            ngrok.set_auth_token(ng_token)  # Supply the original credential to the API.
+          except Exception as exc:
+            details = redact_credential_output(str(exc), (ng_token,))  # SDK failures can repeat their inputs.
+            raise RuntimeError(f"Ngrok authentication setup failed: {details}") from None
           self.P(f"Ngrok initiated for {self.unique_identification}.")
         # endif ng_token present
       # endif ngrok api used
       return
 
     def maybe_start_tunnel_engine_ngrok(self):
-      """
+      """Start the configured ngrok API tunnel with credential-free diagnostics.
 
-      TODO:
-        - if no edge/domain is specified, the api should generate a url and return it while
-          persisting the url in the instance local cache for future use. When the instance is
-          restarted, the same url should be used.
+      Parameters
+      ----------
+      None
+
+      Returns
+      -------
+      None
+
+      Examples
+      --------
+      >>> plugin.maybe_start_tunnel_engine_ngrok()  # doctest: +SKIP
       """
+      # TODO: Cache the generated URL for an instance without an explicit domain or edge.
       # Maybe make this asynchronous?
       if self.get_ngrok_use_api() and not self.tunnel_engine_started:
         self.P(f"Ngrok starting for {self.unique_identification}...")
         tunnel_kwargs, valid = self.get_ngrok_tunnel_kwargs()
         if valid:
+          credentials = (tunnel_kwargs['authtoken'],)  # The same token may be echoed in other diagnostics.
           if self.cfg_debug_web_app:
-            self.P(f'Ngrok tunnel kwargs: {tunnel_kwargs}')
-          self.ngrok_listener = ngrok.forward(**tunnel_kwargs)
+            public_kwargs = {key: value for key, value in tunnel_kwargs.items() if key != 'authtoken'}
+            self.P(redact_credential_output(f'Ngrok tunnel kwargs: {public_kwargs}', credentials))
+          try:
+            self.ngrok_listener = ngrok.forward(**tunnel_kwargs)  # Keep the actual forwarding arguments intact.
+          except Exception as exc:
+            details = redact_credential_output(str(exc), credentials)  # Omit the unfiltered exception chain.
+            raise RuntimeError(f"Ngrok forwarding failed: {details}") from None
           if self.app_url is not None:
-            self.P(f"Ngrok started on URL `{self.app_url}` ({self._signature}).")
+            message = f"Ngrok started on URL `{self.app_url}` ({self._signature})."
           else:
             edge = tunnel_kwargs.get('labels')
             domain = tunnel_kwargs.get('domain')
             str_tunnel = f"edge `{edge}`" if edge is not None else f"domain `{domain}`"
-            self.P(f"Ngrok started on {str_tunnel} ({self._signature}).")
+            message = f"Ngrok started on {str_tunnel} ({self._signature})."
+          self.P(redact_credential_output(message, credentials))
           # endif app_url
           self.tunnel_engine_started = True
         # endif valid tunnel kwargs

@@ -2,6 +2,7 @@
 
 import base64
 import os
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin
 from naeural_core.business.base.web_app.base_web_app_plugin import BaseWebAppPlugin
+from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin, ngrok
 from naeural_core.config.runtime_dauth_credentials import (
   DAUTH_CREDENTIALS_KEY, STARTUP_CREDENTIAL_ENV_NAMES, RuntimeDauthCredentials,
   dauth_redaction_values, get_node_local_credential, node_mqtt_parameters, resolve_minio_credential_refs,
@@ -109,6 +111,65 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
     self.assertEqual(config['ACCESS_KEY'], '$EE_MINIO_ACCESS_KEY')  # Shared config preserves the reference.
     self.assertEqual(resolved['ACCESS_KEY'], 'synthetic-storage')
     self.assertEqual(resolved['SECRET_KEY'], config['SECRET_KEY'])  # Monitor authority stays separate.
+
+  def test_ngrok_debug_and_sdk_errors_keep_startup_token_private(self):
+    """Use the real ngrok startup hook with a private token and debug enabled.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_ngrok_debug_and_sdk_errors_keep_startup_token_private').run()  # doctest: +SKIP
+    """
+    token = 'synthetic-ngrok-startup-token'
+    with patch.dict(os.environ, {'EE_NGROK_AUTH_TOKEN': token}):
+      runtime = RuntimeDauthCredentials(private_startup=True)
+      self.assertNotIn('EE_NGROK_AUTH_TOKEN', os.environ)  # The API must use the private reader.
+
+    plugin = _NgrokMixinPlugin()
+    plugin.cfg_debug_web_app = plugin.cfg_tunnel_engine_enabled = True
+    plugin.cfg_tunnel_engine_parameters = {'NGROK_DOMAIN': 'http://fixture.invalid'}
+    plugin.get_default_tunnel_engine_parameters = plugin.get_default_tunnel_engine_parameters_ngrok
+    plugin.global_shmem = {DAUTH_CREDENTIALS_KEY: runtime}
+    plugin.os_environ = {}  # No environment fallback can satisfy this test.
+    plugin.port, plugin.unique_identification, plugin._signature = 8080, 'ngrok-fixture', 'fixture'
+    plugin.tunnel_engine_initiated = plugin.tunnel_engine_started = False
+    plugin.P = Mock()
+
+    with patch.object(ngrok, 'set_auth_token') as configure, patch.object(ngrok, 'forward') as forward:
+      plugin.maybe_init_tunnel_engine_ngrok()
+      plugin.maybe_start_tunnel_engine_ngrok()
+      configure.assert_called_once_with(token)
+      forward.assert_called_once_with(authtoken=token, addr=8080, domain='fixture.invalid', proto='http')
+      self.assertTrue(plugin.tunnel_engine_started)
+      debug = next(call.args[0] for call in plugin.P.call_args_list if 'Ngrok tunnel kwargs:' in call.args[0])
+      self.assertNotIn('authtoken', debug)  # Keep the route and port without publishing the private argument.
+      self.assertIn('fixture.invalid', debug)
+      self.assertIn('8080', debug)
+
+      for adapter, reset, start in (
+        (configure, 'tunnel_engine_initiated', plugin.maybe_init_tunnel_engine_ngrok),
+        (forward, 'tunnel_engine_started', plugin.maybe_start_tunnel_engine_ngrok),
+      ):
+        setattr(plugin, reset, False)  # Repeat the corresponding normal startup transition.
+        adapter.side_effect = ValueError('Fixture rejected ' + token)
+        try:
+          start()
+        except RuntimeError:
+          report = traceback.format_exc()  # The normal caller can still log the raised error safely.
+          self.assertIn('Fixture rejected [REDACTED]', report)
+          self.assertNotIn(token, report)
+        else:
+          self.fail('Provider failure must still propagate')
+
+    self.assertFalse(plugin.tunnel_engine_started)
+    self.assertTrue(all(token not in call.args[0] for call in plugin.P.call_args_list))
 
   def test_refresh_replaces_remote_grants_with_only_optional_git_fallback(self):
     """A fresh worker role clears oracle grants, including locally provisioned fallback."""

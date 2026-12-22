@@ -2,6 +2,7 @@ from naeural_core.manager import Manager
 from naeural_core import Logger
 from naeural_core.local_libraries import _ConfigHandlerMixin
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import resolve_minio_credential_refs
 import traceback
 
 class FileSystemManager(Manager, _ConfigHandlerMixin):
@@ -44,7 +45,7 @@ class FileSystemManager(Manager, _ConfigHandlerMixin):
     return _class_def
 
 
-  def create_file_system(self):
+  def create_file_system(self, *, lookup=None):
     """Instantiate the configured remote filesystem backend.
 
     Resolve the backend from its configured type, give it the uploader
@@ -52,7 +53,8 @@ class FileSystemManager(Manager, _ConfigHandlerMixin):
 
     Parameters
     ----------
-    None
+    lookup : callable, optional
+      Private credential reader for the stock MinIO uploader.
 
     Returns
     -------
@@ -82,7 +84,9 @@ class FileSystemManager(Manager, _ConfigHandlerMixin):
     _cls = self._get_plugin_class(plugin_name)
     # Keep the mapping available for later operations on this manager.
     config = self.config['CONFIG_UPLOADER']
-    self.uploader_config = config
+    self.uploader_config = config  # Keep the shared view free of newly resolved startup values.
+    if plugin_name == 'minio' and lookup is not None:
+      config = resolve_minio_credential_refs(config, lookup)  # Resolve only the MinIO account's matching fields.
 
     try:
       # Log the configured fields without including access credentials.

@@ -8,6 +8,7 @@ import urllib3
 
 from naeural_core import constants as ct
 from naeural_core.business.base import BasePluginExecutor
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 
 __VER__ = '0.2.3'
 
@@ -119,12 +120,16 @@ class MinioMonit01Plugin(BasePluginExecutor):
       from minio.credentials import StaticProvider
       from minio.minioadmin import MinioAdmin
 
-      access = env['EE_MINIO_MONITOR_ACCESS_KEY']
-      if access == env.get('EE_MINIO_ACCESS_KEY'):
+      shmem = getattr(self, 'global_shmem', None)
+      access = get_node_local_credential(shmem, 'EE_MINIO_MONITOR_ACCESS_KEY', environment=env)
+      secret = get_node_local_credential(shmem, 'EE_MINIO_MONITOR_SECRET_KEY', environment=env)
+      if access is None or secret is None:
+        raise ValueError('MinIO usage credentials missing')
+      if access == get_node_local_credential(shmem, 'EE_MINIO_ACCESS_KEY', environment=env):
         raise ValueError('Dedicated usage credentials required')
       client = MinioAdmin(
         endpoint=env['EE_MINIO_MONITOR_ENDPOINT'],
-        credentials=StaticProvider(access, env['EE_MINIO_MONITOR_SECRET_KEY']),
+        credentials=StaticProvider(access, secret),
         secure=True, cert_check=True,
         http_client=_UsagePool(
           cert_reqs='CERT_REQUIRED', timeout=urllib3.Timeout(connect=3, read=5),

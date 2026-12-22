@@ -8,6 +8,7 @@ from collections import ChainMap
 from copy import deepcopy
 
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import STARTUP_CREDENTIAL_ENV_NAMES
 from ratio1.const.base import dAuth
 
 
@@ -15,13 +16,18 @@ DAUTH_SECRET_PLACEHOLDER = dAuth.DAUTH_SECRET_PLACEHOLDER
 ENV_SECRET_PREFIX = "$EE_"
 _MISSING = object()
 _SECRET_STRUCTURE_MARKER = "__R1_SECRET_STRUCTURE_MARKER__"
+_HF_REFERENCES = frozenset({"EE_HF_TOKEN", "HF_TOKEN"})
+_SERVING_CREDENTIAL_REFERENCES = {
+  "HF_TOKEN": _HF_REFERENCES,
+  "OPENAI_API_KEY": frozenset({"EE_OPENAI_API_KEY"}),
+}
 
 
 class RuntimeSecretResolutionError(ValueError):
   """Raised when a redacted pipeline cannot be resolved without ambiguity."""
 
 
-def resolve_environment_references(value, environment=None):
+def resolve_environment_references(value, environment=None, *, private_startup=False, preserve=None, on_blocked=None):
   """Return a copy with pipeline environment references resolved recursively.
 
   Parameters
@@ -30,27 +36,45 @@ def resolve_environment_references(value, environment=None):
       JSON-like pipeline value to copy and resolve.
   environment : Mapping[str, str] or None, optional
       Environment source. ``os.environ`` is used when omitted.
+  private_startup : bool, optional
+      Reserve registered startup references for their authorized consumers.
+  preserve : callable or None
+      Predicate accepting a path and exact credential name.
+  on_blocked : callable or None
+      Diagnostic callback receiving only the registered credential name.
 
   Returns
   -------
   Any
-      A detached runtime value. Missing references resolve to ``None``, matching
-      the historical stream-loading behavior.
+      Detached runtime configuration. Missing references resolve to ``None``.
+
+  Examples
+  --------
+  >>> resolve_environment_references({"URL": "$EE_MQTT"}, private_startup=True)
+  {'URL': None}
   """
   environment = os.environ if environment is None else environment
-  if isinstance(value, dict):
-    return {
-      key: resolve_environment_references(item, environment=environment)
-      for key, item in value.items()
-    }
-  if isinstance(value, list):
-    return [
-      resolve_environment_references(item, environment=environment)
-      for item in value
-    ]
-  if isinstance(value, str) and value.startswith(ENV_SECRET_PREFIX):
-    return environment.get(value[1:])
-  return deepcopy(value)
+
+  def resolve(item, path):
+    if isinstance(item, dict):
+      return {key: resolve(child, None if path is None else path + (key,))
+              for key, child in item.items()}  # Carry field paths only when the caller uses them.
+    if isinstance(item, list):
+      return [resolve(child, None if path is None else path + (idx,))
+              for idx, child in enumerate(item)]  # List positions are distinct from named fields.
+    if isinstance(item, str) and (item.startswith(ENV_SECRET_PREFIX) or item == "$HF_TOKEN"):
+      name = item[1:]
+      if private_startup and name.upper() in STARTUP_CREDENTIAL_ENV_NAMES:
+        if preserve is not None and preserve(path, name):
+          return item  # Transport the reference; only the consumer can read the value.
+        if on_blocked is not None:
+          on_blocked(name.upper())  # Do not log paths, settings, or values from user input.
+        return None  # Explicitly disallow generic expansion even if the environment contains a later copy.
+      if item.startswith(ENV_SECRET_PREFIX):
+        return environment.get(name)  # Keep ordinary interpolation and legacy opt-out.
+    return deepcopy(item)
+
+  return resolve(value, None if preserve is None else ())
 
 
 def contains_dauth_secret_placeholder(value):
@@ -209,7 +233,9 @@ def resolve_dauth_plugin_secrets(redacted_plugins, runtime_plugins, secret_plugi
   return resolve(redacted_plugins, runtime_plugins, secret_plugins, "PLUGINS")
 
 
-def build_runtime_pipeline_config(canonical_pipeline, secret_plugins=None, environment=None):
+def build_runtime_pipeline_config(
+    canonical_pipeline, secret_plugins=None, environment=None, *, private_startup=False, on_blocked_reference=None,
+):
   """Build a detached runtime pipeline from canonical redacted configuration.
 
   Parameters
@@ -220,23 +246,52 @@ def build_runtime_pipeline_config(canonical_pipeline, secret_plugins=None, envir
       Sparse dAuth ``PLUGINS`` tree. Required when placeholders are present.
   environment : Mapping[str, str] or None, optional
       Environment source used for ``$EE_*`` references.
+  private_startup : bool, optional
+      Reserve registered startup references for their scoped consumers.
+  on_blocked_reference : callable or None, optional
+      Receive a registered name when its reference appears outside an authorized field.
 
   Returns
   -------
   dict
       Runtime-only pipeline configuration.
+
+  Examples
+  --------
+  >>> build_runtime_pipeline_config({"URL": "$EE_MQTT"}, private_startup=True)
+  {'URL': None}
   """
-  if (canonical_pipeline.get(ct.CONFIG_STREAM.K_NAME) == ct.CONST_ADMIN_PIPELINE_NAME
-      and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS')):
-    # Stock admin consumers resolve their own reference when they need a credential.
-    environment = ChainMap(
-      {key: "$" + key for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS},
-      os.environ if environment is None else environment,
+  admin_pipeline = canonical_pipeline.get(ct.CONFIG_STREAM.K_NAME) == ct.CONST_ADMIN_PIPELINE_NAME
+  if private_startup:
+    def preserve(path, name):
+      # Only direct plugin instances can declare local consumer settings.
+      if (len(path) < 5 or path[0] != ct.CONFIG_STREAM.K_PLUGINS or not isinstance(path[1], int)
+          or path[2] != ct.CONFIG_PLUGIN.K_INSTANCES or not isinstance(path[3], int)):
+        return False
+      if path[4] == "STARTUP_AI_ENGINE_PARAMS" and len(path) in (6, 7) and isinstance(path[5], str):
+        # BusinessManager accepts a flat single-engine mapping or a mapping per engine.
+        return name in _SERVING_CREDENTIAL_REFERENCES.get(path[-1], ())
+      if len(path) == 5:
+        plugin = canonical_pipeline[ct.CONFIG_STREAM.K_PLUGINS][path[1]]
+        signature = plugin.get(ct.CONFIG_PLUGIN.K_SIGNATURE)
+        if path[4] == "HUGGINGFACE_API_TOKEN":
+          return signature == "VLLM_AGENT" and name in _HF_REFERENCES  # Its scoped reader supplies the local runner.
+        if admin_pipeline and path[4] == "CLOUDFLARE_TOKEN" and isinstance(signature, str):
+          return name == getattr(ct, "DAUTH_CLOUDFLARE_KEYS", {}).get(signature)  # Keep the stock admin tunnel binding.
+      return False
+
+    runtime_pipeline = resolve_environment_references(
+      canonical_pipeline, environment=environment, private_startup=True,
+      preserve=preserve, on_blocked=on_blocked_reference,
     )
-  runtime_pipeline = resolve_environment_references(
-    canonical_pipeline,
-    environment=environment,
-  )
+  else:
+    if admin_pipeline and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS'):
+      # Retain the legacy admin behavior when the node has not opted in.
+      environment = ChainMap(
+        {key: "$" + key for key in dAuth.DAUTH_CREDENTIAL_ENV_KEYS},
+        os.environ if environment is None else environment,
+      )
+    runtime_pipeline = resolve_environment_references(canonical_pipeline, environment=environment)
   if not contains_dauth_secret_placeholder(canonical_pipeline):
     return runtime_pipeline
 
@@ -288,7 +343,7 @@ def _is_inert_capture_tree(value):
   return value_type in (int, float, bool, type(None))
 
 
-def build_capture_pipeline_config(canonical_pipeline, environment=None):
+def build_capture_pipeline_config(canonical_pipeline, environment=None, *, private_startup=False):
   """Build a capture-safe pipeline without exposing plugin secret values.
 
   Capture configuration may contain local ``$EE_*`` references outside
@@ -302,6 +357,8 @@ def build_capture_pipeline_config(canonical_pipeline, environment=None):
       Canonical pipeline with unresolved plugin secret references.
   environment : Mapping[str, str] or None, optional
       Capture reference source; the current process environment is the default.
+  private_startup : bool, optional
+      Block registered startup references from capture fields.
 
   Returns
   -------
@@ -309,7 +366,13 @@ def build_capture_pipeline_config(canonical_pipeline, environment=None):
       Detached capture fields with canonical, unresolved ``PLUGINS``. Plain
       JSON trees skip the discarded plugin resolution; custom objects or
       environment mappings retain the legacy traversal and exception behavior.
+
+  Examples
+  --------
+  >>> build_capture_pipeline_config({"URL": "$EE_MQTT"}, private_startup=True)
+  {'URL': None}
   """
+  options = {"private_startup": True} if private_startup else {}
   plugins_key = ct.CONFIG_STREAM.K_PLUGINS
   canonical_plugins = canonical_pipeline.get(plugins_key, _MISSING)
   # The normal callers supply JSON-loaded configs and os.environ. Only inert
@@ -330,7 +393,7 @@ def build_capture_pipeline_config(canonical_pipeline, environment=None):
   if inert_config:
     return {
       key: deepcopy(value) if key == plugins_key else resolve_environment_references(
-        value, environment=environment,
+        value, environment=environment, **options,
       )
       for key, value in canonical_pipeline.items()
     }
@@ -338,7 +401,7 @@ def build_capture_pipeline_config(canonical_pipeline, environment=None):
   # silently changing their lookup order, copy hooks or failures.
   capture_pipeline = resolve_environment_references(
     canonical_pipeline,
-    environment=environment,
+    environment=environment, **options,
   )
   if canonical_plugins is not _MISSING:
     capture_pipeline[plugins_key] = deepcopy(canonical_plugins)

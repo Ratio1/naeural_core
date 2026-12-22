@@ -119,6 +119,7 @@ class _ManagersInitMixin(object):
     self.P(header, color='b', boxed=True)
 
     credentials = get_dauth_credentials(self.app_shmem)
+    startup_reader = credentials.get_local if credentials is not None and credentials.private_startup_enabled else None
     self._serving_manager = ServingManager(
       log=self.log,
       shmem=self.app_shmem,
@@ -128,6 +129,7 @@ class _ManagersInitMixin(object):
       owner=self,
       # Each fresh worker gets its own pair from the current node generation.
       r1fs_parameters_provider=credentials.r1fs_parameters if credentials is not None else None,
+      startup_credential_reader=startup_reader,
     )
 
     self.app_shmem["serving_manager"] = self._serving_manager
@@ -216,7 +218,11 @@ class _ManagersInitMixin(object):
     if (config or {}).get("ENABLED", True):
       # Keep validation and creation for explicitly configured uploaders.
       self._file_system_manager.validate(raise_if_error=True)
-      self._file_system_manager.create_file_system()
+      credentials = get_dauth_credentials(self._app_shmem)
+      if credentials is not None and credentials.private_startup_enabled:
+        self._file_system_manager.create_file_system(lookup=credentials.get_local)  # Resolve stock refs only for the uploader.
+      else:
+        self._file_system_manager.create_file_system()  # Preserve older config and standalone behavior.
     else:
       self.P("File upload is disabled because the optional uploader is unavailable.")
     self._app_shmem['file_system_manager'] = self._file_system_manager

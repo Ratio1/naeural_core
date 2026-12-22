@@ -30,6 +30,9 @@ from copy import deepcopy
 # os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
 
 from naeural_core import constants as ct
+from naeural_core.config.runtime_dauth_credentials import (
+  SERVING_STARTUP_CREDENTIAL_NAMES, resolve_minio_credential_refs,
+)
 from naeural_core.utils.system_shared_memory import NumpySharedMemory, replace_ndarray_with_shm, replace_shm_with_ndarray
 from naeural_core.utils import shm_diagnostics as shm_diag
 
@@ -129,6 +132,7 @@ class ServingManager(Manager):
                monitor_each_k_inferences=10,
                monitor_callback=None,
                r1fs_parameters_provider=None,
+               startup_credential_reader=None,
                **kwargs):
     """
     The main ServingManager
@@ -142,6 +146,8 @@ class ServingManager(Manager):
       show "extreme" debug info. The default is False.
     r1fs_parameters_provider : callable or None, optional
       Supplies R1FS constructor inputs for a newly starting worker.
+    startup_credential_reader : callable or None, optional
+      Parent-local reader of explicitly authorized model service credentials.
             
       
     **kwargs : TYPE
@@ -174,6 +180,7 @@ class ServingManager(Manager):
 
     """
     self.shmem = shmem
+    self._startup_credential_reader = startup_credential_reader  # The worker receives only selected values.
     self._r1fs_parameters_provider = r1fs_parameters_provider  # This stays in the manager process.
     # TODO: maybe add SharedMemoryManager to each serving process instance under category=ct.SHMEM.SERVING
     # however keep in mind that it will not work for simple dicts!!!
@@ -587,6 +594,9 @@ class ServingManager(Manager):
       shutil.move(source_path, target_path)
     else:
       model_zoo_kwargs = self.cfg_serving_environment.get(ct.MODEL_ZOO_CONFIG) or {}
+      read = self._startup_credential_reader
+      if read is not None:
+        model_zoo_kwargs = resolve_minio_credential_refs(model_zoo_kwargs, read)
       self.log.maybe_download_model(
         url, fn_custom_model_definition, force_download=force_download,
         **model_zoo_kwargs
@@ -1108,6 +1118,7 @@ class ServingManager(Manager):
       npy_shm, npy_shm_kwargs, comm_method = self._create_serving_shm(
         server_name, inprocess, self.get_comm_method())
       self.log.stop_timer('create_server_shm_start()')
+      credential_args = self._startup_credential_args(_Class) if self._startup_credential_reader is not None else {}
       _server = _Class(
         server_name=server_name,
         comm_eng=comm_client,
@@ -1120,6 +1131,7 @@ class ServingManager(Manager):
         version=_version,
         npy_shm_kwargs=npy_shm_kwargs,
         comm_method=comm_method,
+        **credential_args,
       )
       self.log.stop_timer('create_server_new()')
 
@@ -1138,10 +1150,15 @@ class ServingManager(Manager):
         _server.daemon = True
         # An extension's constructor and ordinary start contract still work without the R1FS hook.
         start_with_r1fs = getattr(_server, '_start_with_r1fs_credentials', None)
-        if self._r1fs_parameters_provider is not None and callable(start_with_r1fs):
-          start_with_r1fs(self._r1fs_parameters_provider)
-        else:
-          _server.start()
+        try:
+          if self._r1fs_parameters_provider is not None and callable(start_with_r1fs):
+            start_with_r1fs(self._r1fs_parameters_provider)
+          else:
+            _server.start()
+        finally:
+          if credential_args:
+            _server.__dict__.pop('_startup_local_credentials', None)  # The spawned child owns its own copy.
+            credential_args.clear()  # Drop the constructor staging reference on success or failure.
         sleep(2)
         self.owner.set_loop_stage('3.serving.start.{}.postsleep'.format(server_name))
         if _server.exitcode is not None:
@@ -1215,6 +1232,35 @@ class ServingManager(Manager):
         shm_diag.clear_requests(server_name)
         if cleanup_error is not None and not failed_with_exception:
           raise cleanup_error
+
+  def _startup_credential_args(self, model_class):
+    """Select private constructor credentials for an authorized model class.
+
+    Parameters
+    ----------
+    model_class : type
+      Loaded serving implementation.
+
+    Returns
+    -------
+    dict
+      Private arguments for the new model object, when it has recognized consumers.
+
+    Examples
+    --------
+    >>> serving_manager._startup_credential_args(ModelServingProcess)  # doctest: +SKIP
+    """
+    if not callable(getattr(model_class, 'get_node_local_credential', None)):
+      return {}  # Keep the original constructor protocol for independent implementations.
+    declared = SERVING_STARTUP_CREDENTIAL_NAMES.intersection(model_class.STARTUP_CREDENTIAL_NAMES)
+    read = self._startup_credential_reader  # The node's private reader stays in the parent.
+    selected = {name: read(name) for name in declared}  # Pipeline config never chooses a node service credential.
+    model_zoo = self.cfg_serving_environment.get(ct.MODEL_ZOO_CONFIG) or {}
+    for field in ('access_key', 'secret_key'):
+      name = 'EE_MINIO_' + field.upper()
+      if model_zoo.get(field) == '$' + name:
+        selected[name] = read(name)  # Only the node's trusted source can authorize its MinIO account.
+    return {'startup_local_credentials': selected} if selected else {}
 
   def _show_serving_error(self, server_name, result):
     # TODO: on every error deallocate parallel serving process

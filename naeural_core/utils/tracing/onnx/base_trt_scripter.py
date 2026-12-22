@@ -10,9 +10,6 @@ import abc
 
 from naeural_core.local_libraries.nn.th.utils import th_resize_with_pad
 from naeural_core.utils.tracing.base_scripter import BaseScripter
-from ratio1 import load_dotenv
-
-load_dotenv()
 
 class BaseTensorRTScripter(BaseScripter):
   def __init__(

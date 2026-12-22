@@ -5,7 +5,9 @@ import json
 import os
 from threading import Lock
 
-from naeural_core.utils.process_credentials import RetiredCredentialFingerprints
+from naeural_core.utils.process_credentials import (
+  CREDENTIAL_ENV_NAMES, RetiredCredentialFingerprints, configured_credential_values,
+)
 from ratio1.const import COMMS
 from ratio1.const.base import dAuth
 from ratio1.const.environment import ENVIRONMENT
@@ -14,6 +16,11 @@ from ratio1.const.environment import ENVIRONMENT
 DAUTH_CREDENTIALS_KEY = "_runtime_dauth_credentials"
 _MQTT_SIGNING_KEY = "EE_MQTT_JWT_KEY"
 _PRIVATE_KEYS = dAuth.DAUTH_CREDENTIAL_ENV_KEYS | {_MQTT_SIGNING_KEY}  # Capture local provisioning even on an older SDK.
+_ORACLE_KEY = dAuth.DAUTH_ORACLE_SECRET_ENV_KEY
+STARTUP_CREDENTIAL_ENV_NAMES = CREDENTIAL_ENV_NAMES | _PRIVATE_KEYS
+SERVING_STARTUP_CREDENTIAL_NAMES = frozenset({'EE_HF_TOKEN', 'HF_TOKEN', 'EE_OPENAI_API_KEY'})
+_LOCAL_KEYS = STARTUP_CREDENTIAL_ENV_NAMES - _PRIVATE_KEYS - {_ORACLE_KEY}  # Grants and oracle custody stay separate.
+MINIO_TRANSFER_CREDENTIAL_FIELDS = {'ACCESS_KEY': 'EE_MINIO_ACCESS_KEY', 'SECRET_KEY': 'EE_MINIO_SECRET_KEY'}
 _TUNNEL_PREFIX = "EE_CLOUDFLARE_TOKEN_"
 MQTT_PASSWORD_REF = "$EE_MQTT"
 GIT_TOKEN_REF = "$EE_GITVER"
@@ -143,7 +150,10 @@ class RuntimeDauthCredentials:
 
   Parameters
   ----------
-  None
+  private_startup : bool, optional
+    Take all registered startup credentials when matching Edge consumers are installed.
+  dotenv : mapping, optional
+    Parsed local settings, with the same precedence as the legacy dotenv loader.
 
   Returns
   -------
@@ -158,15 +168,145 @@ class RuntimeDauthCredentials:
   True
   """
 
-  def __init__(self):
-    # Move only the known stock credentials out of the node's inherited environment.
-    self.__local = {key: os.environ.pop(key) for key in _PRIVATE_KEYS if key in os.environ}
+  def __init__(self, *, private_startup=False, dotenv=None):
+    self.__retired = RetiredCredentialFingerprints()  # This is consulted only for redaction.
+    self.__services = None  # The legacy holder only owns stock dAuth values.
+    if private_startup:
+      startup = self.__take_startup(dotenv or {})  # Take local credentials before config, plugins or children start.
+      self.__local = {key: value for key, value in startup.items() if key in _PRIVATE_KEYS}
+      self.__services = {key: value for key, value in startup.items() if key in _LOCAL_KEYS}
+      self.__remember_startup({key: (value,) for key, value in startup.items()
+                               if key not in self.__local and key not in self.__services})  # Retain only fingerprints of unused spellings.
+    else:
+      self.__local = {key: os.environ.pop(key) for key in _PRIVATE_KEYS if key in os.environ}
     if self.__local.get(_MQTT_SIGNING_KEY) == "null":
       self.__local.pop(_MQTT_SIGNING_KEY)  # The missing-key sentinel is not a credential to redact.
     self.__local_mqtt = {key: os.getenv(key) for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)}
     self.__latest = None  # No oracle has replaced local bootstrap inputs yet.
     self.__refresh_lock = Lock()  # A concurrent replacement must retire each preceding generation once.
-    self.__retired = RetiredCredentialFingerprints()  # This is consulted only for redaction.
+
+  def __take_startup(self, dotenv):
+    """Take startup credentials and install only ordinary dotenv settings.
+
+    Parameters
+    ----------
+    dotenv : mapping
+      Parsed local file settings.
+
+    Returns
+    -------
+    dict
+      Effective credentials other than the SDK-owned oracle secret.
+
+    Examples
+    --------
+    >>> credentials = RuntimeDauthCredentials(private_startup=True)  # doctest: +SKIP
+    """
+    # Import the coordinated SDK APIs only for the opted-in Edge release.
+    from ratio1.bc.base import BaseBlockEngine
+    from ratio1.utils.startup_credentials import take_startup_credentials
+
+    BaseBlockEngine.capture_startup_oracle_secret(
+      dotenv_value=dotenv.get(_ORACLE_KEY), on_retired=self.__remember_startup,
+    )  # The oracle value never enters the shared node holder.
+    startup = take_startup_credentials(STARTUP_CREDENTIAL_ENV_NAMES - {_ORACLE_KEY}, on_retired=self.__remember_startup)
+    for key, value in dotenv.items():
+      name = key.upper()  # The loader already normalizes names, including on bare-metal deployments.
+      if name == _ORACLE_KEY:
+        continue  # The SDK already handled this value and its startup fingerprint.
+      if name in STARTUP_CREDENTIAL_ENV_NAMES:
+        if key in startup and startup[key] != value:
+          self.__remember_startup({key: (startup[key],)})  # Old aliases remain masked after a file override.
+        startup[key] = value  # Preserve the loader's precedence without exporting the file credential.
+      else:
+        os.environ[key] = value  # Preserve ordinary dotenv behavior.
+    return startup
+
+  def __remember_startup(self, retired):
+    """Remember fingerprints for overwritten or unused startup values.
+
+    Parameters
+    ----------
+    retired : mapping
+      Original names and their retired values.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> # An overwritten inference token list contributes its individual tokens as well.
+    """
+    values = set()
+    for name, entries in retired.items():
+      for value in entries:
+        values.update(configured_credential_values({name: value}))
+        if name.upper() == _MQTT_SIGNING_KEY and value not in ('', 'null'):
+          values.add(value)  # The signing key is protected even on older registries.
+    self.__retired.remember(values)  # Leave no previous credential plaintext in the holder.
+
+  @property
+  def private_startup_enabled(self):
+    """Report whether the holder owns the startup service credentials.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      Whether local service lookups and all protected refs are enabled.
+
+    Examples
+    --------
+    >>> RuntimeDauthCredentials().private_startup_enabled
+    False
+    """
+    return self.__services is not None
+
+  @property
+  def deferred_env_keys(self):
+    """Return the credential references reserved for their private consumers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    frozenset
+      Registry of credential names whose references should stay unresolved.
+
+    Examples
+    --------
+    >>> 'EE_MQTT' in RuntimeDauthCredentials().deferred_env_keys
+    True
+    """
+    return STARTUP_CREDENTIAL_ENV_NAMES if self.private_startup_enabled else dAuth.DAUTH_CREDENTIAL_ENV_KEYS
+
+  def get_local(self, key, default=None):
+    """Read one startup service credential without consulting verified grants.
+
+    Parameters
+    ----------
+    key : str
+      Exact environment spelling used by the local service consumer.
+    default : object, optional
+      Value used when the setting was absent.
+
+    Returns
+    -------
+    str or object
+      The configured value, including an empty string, or the default.
+
+    Examples
+    --------
+    >>> RuntimeDauthCredentials().get_local('IPINFO_TOKEN') is None
+    True
+    """
+    return (self.__services or {}).get(key, default)
 
   def __remember_retired(self, previous, current, local_updater):
     """Keep only diagnostic fingerprints of values removed from a grant generation.
@@ -245,7 +385,9 @@ class RuntimeDauthCredentials:
       self.__remember_retired(previous, credentials, local_updater)
       self.__latest = credentials, broker  # Bind the password to the service assigned in the same reply.
       self.__local = local_updater  # The remaining bootstrap values can be matched through fingerprints alone.
-    settings = {key: value for key, value in verified_grants.items() if key not in _PRIVATE_KEYS}  # Keep private grants scoped.
+    protected = STARTUP_CREDENTIAL_ENV_NAMES if self.private_startup_enabled else _PRIVATE_KEYS
+    settings = {key: value for key, value in verified_grants.items()
+                if (key.upper() if self.private_startup_enabled else key) not in protected}  # Never export local service keys from a reply.
     if broker:
       # Strict config replacement and old environment readers must see the same identity as the holder.
       settings.update({key: broker[key] for key in (*_MQTT_IDENTITY_FIELDS.values(), ENVIRONMENT.EE_MQTT_HOSTS)})
@@ -319,6 +461,12 @@ class RuntimeDauthCredentials:
     granted = {} if latest is None else latest[0]
     relay_passwords = (_relay_credentials(self.__local)[1], _relay_credentials(granted)[1])
     known = frozenset(value for value in (*self.__local.values(), *granted.values(), *relay_passwords) if value)
+    if self.private_startup_enabled:
+      from ratio1.bc.base import BaseBlockEngine
+      known |= configured_credential_values(self.__services)  # Mask both the inference list and its individual tokens.
+      oracle_secret = BaseBlockEngine.oracle_secret()  # The SDK remains the sole owner of the usable oracle value.
+      if oracle_secret:
+        known |= {oracle_secret}
     return known | {self.__retired}  # Callers can match retired values only in supplied text.
 
   def mqtt_parameters(self, params):
@@ -429,6 +577,67 @@ def get_dauth_credentials(shmem):
   True
   """
   return (shmem or {}).get(DAUTH_CREDENTIALS_KEY)  # Standalone plugin and manager harnesses have no holder.
+
+
+def get_node_local_credential(shmem, name, default=None, *, environment=None):
+  """Resolve one registered local service credential for its node consumer.
+
+  Parameters
+  ----------
+  shmem : dict or None
+    Shared services of the consumer's node, if attached to one.
+  name : str
+    Exact registered local credential name used by the consumer.
+  default : object, optional
+    Result when the credential is absent.
+  environment : mapping, optional
+    Existing environment view for a standalone or legacy consumer.
+
+  Returns
+  -------
+  str or object
+    The private value, a legacy environment value, or the default.
+
+  Examples
+  --------
+  >>> get_node_local_credential({}, 'IPINFO_TOKEN', environment={}) is None
+  True
+  """
+  if name not in _LOCAL_KEYS:
+    return default  # Keep role-scoped grants and oracle custody out of this API.
+  holder = get_dauth_credentials(shmem)
+  if holder is not None and holder.private_startup_enabled:
+    return holder.get_local(name, default)  # An opted-in node resolves only the captured startup value.
+  env = os.environ if environment is None else environment  # Preserve legacy and standalone behavior.
+  return env.get(name, default)
+
+
+def resolve_minio_credential_refs(settings, lookup):
+  """Resolve stock MinIO references in a copy used for one storage operation.
+
+  Parameters
+  ----------
+  settings : dict
+    Upload or download arguments containing unresolved node references.
+  lookup : callable
+    Accessor of the MinIO transfer account's startup values.
+
+  Returns
+  -------
+  dict
+    Isolated arguments for this authorized MinIO consumer.
+
+  Examples
+  --------
+  >>> resolve_minio_credential_refs({'endpoint': 'storage.invalid'}, {}.get)
+  {'endpoint': 'storage.invalid'}
+  """
+  resolved = settings.copy()  # Shared config must keep its references after use.
+  for field in resolved:
+    name = MINIO_TRANSFER_CREDENTIAL_FIELDS.get(field.upper())
+    if name and resolved[field] == '$' + name:
+      resolved[field] = lookup(name)  # Only the stock field can ask for its matching credential.
+  return resolved
 
 
 def dauth_redaction_values(shmem):

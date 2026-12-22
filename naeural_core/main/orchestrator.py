@@ -178,7 +178,9 @@ class Orchestrator(DecentrAIObject,
     # Keep one holder for this node and pass consumers the existing runtime service reference.
     self._app_shmem = {}
     if dauth_credentials is None and hasattr(ct, 'DAUTH_CLOUDFLARE_KEYS'):
-      dauth_credentials = RuntimeDauthCredentials()  # Support embedding the new node without the standard launcher.
+      dauth_credentials = RuntimeDauthCredentials(
+        private_startup=getattr(ct, 'PRIVATE_STARTUP_CREDENTIALS', False) is True,
+      )  # Support embedding the new node without the standard launcher.
     if dauth_credentials is not None:
       self._app_shmem[DAUTH_CREDENTIALS_KEY] = dauth_credentials
     self._app_monitor = None
@@ -1273,6 +1275,8 @@ class Orchestrator(DecentrAIObject,
       self._runtime_secret_cache = {}
     if not hasattr(self, "_runtime_secret_retry_state"):
       self._runtime_secret_retry_state = {}
+    if not hasattr(self, "_blocked_startup_references"):
+      self._blocked_startup_references = {}  # Bound warning state by the startup credential registry.
     if not hasattr(self, "_thread_runtime_secret_resolver"):
       self._thread_runtime_secret_resolver = None
     if not hasattr(self, "_runtime_secret_request_worker"):
@@ -1282,6 +1286,55 @@ class Orchestrator(DecentrAIObject,
     if not hasattr(self, "_runtime_secret_request_job_id"):
       self._runtime_secret_request_job_id = None
     return
+
+  def _pipeline_uses_private_startup(self):
+    """Determine whether pipelines keep startup credentials outside general interpolation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      Whether this node took its service credentials into private runtime storage.
+
+    Examples
+    --------
+    >>> node._pipeline_uses_private_startup()  # doctest: +SKIP
+    """
+    credentials = get_dauth_credentials(getattr(self, "_app_shmem", None))
+    return credentials is not None and credentials.private_startup_enabled
+
+  def _build_runtime_pipeline_config(self, canonical_pipeline, secret_plugins=None):
+    """Apply the node's startup credential policy when publishing a runtime pipeline.
+
+    Parameters
+    ----------
+    canonical_pipeline : dict
+      Persisted pipeline configuration.
+    secret_plugins : object, optional
+      Validated sparse tree of job-specific dAuth secrets.
+
+    Returns
+    -------
+    dict
+      Detached runtime configuration.
+
+    Examples
+    --------
+    >>> node._build_runtime_pipeline_config({"NAME": "example"})  # doctest: +SKIP
+    """
+    def warn(name):
+      marker = object()
+      if self._blocked_startup_references.setdefault(name, marker) is marker:
+        # Only the registered name is included. Reconciliation can revisit the same pipeline.
+        self.P(f"Ignoring private startup credential reference ${name} outside a supported field.", color="y")
+
+    return build_runtime_pipeline_config(
+      canonical_pipeline, secret_plugins=secret_plugins,
+      private_startup=self._pipeline_uses_private_startup(), on_blocked_reference=warn,
+    )
 
   def _reconcile_runtime_streams(self, canonical_streams):
     """Publish immediately resolvable streams and prune stale secret state.
@@ -1299,7 +1352,7 @@ class Orchestrator(DecentrAIObject,
       runtime_streams = {}
       for pipeline_name, pipeline_config in canonical_streams.items():
         if not contains_dauth_secret_placeholder(pipeline_config):
-          runtime_streams[pipeline_name] = build_runtime_pipeline_config(
+          runtime_streams[pipeline_name] = self._build_runtime_pipeline_config(
             pipeline_config
           )
           continue
@@ -1315,7 +1368,7 @@ class Orchestrator(DecentrAIObject,
         if cache_key not in self._runtime_secret_cache:
           continue
         try:
-          runtime_streams[pipeline_name] = build_runtime_pipeline_config(
+          runtime_streams[pipeline_name] = self._build_runtime_pipeline_config(
             canonical_pipeline=pipeline_config,
             secret_plugins=self._runtime_secret_cache[cache_key],
           )
@@ -1347,8 +1400,9 @@ class Orchestrator(DecentrAIObject,
     with self._runtime_config_lock:
       eligible_names = set(self._runtime_dct_config_streams)
       canonical_streams = deepcopy(self._current_dct_config_streams)
+    options = {"private_startup": True} if self._pipeline_uses_private_startup() else {}
     return {
-      name: build_capture_pipeline_config(config)
+      name: build_capture_pipeline_config(config, **options)
       for name, config in canonical_streams.items()
       if name in eligible_names
     }
@@ -1471,7 +1525,7 @@ class Orchestrator(DecentrAIObject,
           response=response,
           expected_job_id=job_id,
         )
-        runtime_pipeline = build_runtime_pipeline_config(
+        runtime_pipeline = self._build_runtime_pipeline_config(
           canonical_pipeline=pipeline_config,
           secret_plugins=secret_plugins,
         )
@@ -2498,7 +2552,8 @@ class Orchestrator(DecentrAIObject,
 
     # Transform the detached copy outside the lock, using the same redaction
     # boundary as the all-stream capture path without traversing other streams.
-    return {admin_name: build_capture_pipeline_config(canonical_admin)}
+    options = {"private_startup": True} if self._pipeline_uses_private_startup() else {}
+    return {admin_name: build_capture_pipeline_config(canonical_admin, **options)}
 
   def collect_data(self):
     """

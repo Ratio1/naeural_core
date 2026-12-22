@@ -6,9 +6,6 @@ from naeural_core.utils.tracing.base_scripter import BaseScripter
 from ratio1 import load_dotenv
 
 
-load_dotenv()
-
-
 def load_model_full(
   log, model_name, model_factory, weights, hyperparams,
   weights_filename=None, hyperparams_filename=None,
@@ -51,13 +48,14 @@ def load_model_full(
     raise Exception('`hyperparams_filename` not provided and `hyperparams` is not a local file. Please either provide '
                     'a path to an existing local file or specify `hyperparams_filename`!')
 
-  download_kwargs = log.config_data.get('MODEL_ZOO_CONFIG', {
-      "endpoint": os.environ["EE_MINIO_ENDPOINT"],
-      "access_key": os.environ["EE_MINIO_ACCESS_KEY"],
-      "secret_key": os.environ["EE_MINIO_SECRET_KEY"],
-      "secure": os.environ["EE_MINIO_SECURE"],
-      "bucket_name": "model-zoo"
-    })
+  download_kwargs = log.config_data.get('MODEL_ZOO_CONFIG')
+  if download_kwargs is None:
+    # Read standalone exporter settings only when needed. Importing the tracer never repopulates os.environ.
+    dotenv = load_dotenv(load_env=False) or {}
+    download_kwargs = {'bucket_name': 'model-zoo'}
+    for field in ('endpoint', 'access_key', 'secret_key', 'secure'):
+      name = 'EE_MINIO_' + field.upper()
+      download_kwargs[field] = dotenv[name] if name in dotenv else os.environ[name]
 
   saved_files, msg = log.maybe_download_model(
     url=weights,

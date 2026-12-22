@@ -258,6 +258,17 @@ transport events and additive `MQTT_RECEIVE` object require both updates.
   are canonical and redacted. Only BusinessManager receives `_runtime_dct_config_streams`, where
   `$EE_*` references and dAuth placeholders are resolved in memory. CaptureManager gets only
   runtime-eligible pipelines with redacted `PLUGINS`.
+- With private startup intake enabled, stock serving workers can read `HF_TOKEN` from
+  `$EE_HF_TOKEN` or `$HF_TOKEN` and `OPENAI_API_KEY` from `$EE_OPENAI_API_KEY`.
+  Put these references in the instance's `STARTUP_AI_ENGINE_PARAMS`, directly for one
+  engine or under its engine name. An eligible worker resolves the token when it initializes.
+  The local vLLM agent also accepts a Hugging Face reference in `HUGGINGFACE_API_TOKEN`.
+  Runtime configuration keeps these references without their values. A protected reference in a
+  generic field such as workload `ENV` resolves to an unset value and produces a warning.
+  Supply a workload's own credential through its job configuration.
+- An enabled MinIO uploader with required private credentials fails startup when a configured
+  account reference or field is unusable. `ACCESS_KEY` pairs with `$EE_MINIO_ACCESS_KEY`, and
+  `SECRET_KEY` pairs with `$EE_MINIO_SECRET_KEY`. An unavailable optional uploader stays disabled.
 - The capture builder copies canonical `PLUGINS` directly for plain JSON trees,
   avoiding environment resolution whose result would immediately be discarded.
   Custom containers/leaves and explicit custom environment mappings retain the

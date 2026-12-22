@@ -40,7 +40,7 @@ def _run_main(orchestrator):
   Parameters
   ----------
   orchestrator : callable
-    What ``main()`` calls to create the Orchestrator: returns the engine or raises.
+    Constructor stub accepting the logger and optional startup credential holder.
 
   Returns
   -------
@@ -49,7 +49,7 @@ def _run_main(orchestrator):
 
   Examples
   --------
-  >>> exit_code, logger = _run_main(lambda log: engine)
+  >>> exit_code, logger = _run_main(lambda log, *, dauth_credentials=None: engine)
   >>> logger._shutdown_log_writer.call_count
   1
   """
@@ -80,8 +80,8 @@ class TestEntrypointLogDrain(unittest.TestCase):
     engine = mock.Mock(__version__="1.0")
     # The orderly end of the main loop.
     engine.main_loop.return_value = ct.CODE_SHUTDOWN
-    # main() with that engine.
-    exit_code, logger = _run_main(lambda log: engine)
+    # Edge startup may pass its credential holder alongside the logger.
+    exit_code, logger = _run_main(lambda log, *, dauth_credentials=None: engine)
     # The main loop's code is returned.
     self.assertEqual(exit_code, ct.CODE_SHUTDOWN)
     # The drain is the last call on the logger, after the "main loop exits" line; before, there was none.
@@ -92,7 +92,7 @@ class TestEntrypointLogDrain(unittest.TestCase):
   def test_main_drains_the_log_writer_after_a_start_that_raised(self):
     """When creating the Orchestrator raises, the traceback lines are written out too before main() returns."""
 
-    def failing(log):
+    def failing(log, *, dauth_credentials=None):
       """
       Stand in for an Orchestrator whose constructor fails.
 
@@ -100,11 +100,17 @@ class TestEntrypointLogDrain(unittest.TestCase):
       ----------
       log : object
         The logger main() passes.
+      dauth_credentials : object or None, optional
+        Startup credential holder supplied by Edge.
 
       Returns
       -------
       None
         Never returns: it raises.
+
+      Examples
+      --------
+      >>> failing(log)  # doctest: +SKIP
       """
       # A start-up failure.
       raise RuntimeError("start failed")
@@ -113,6 +119,8 @@ class TestEntrypointLogDrain(unittest.TestCase):
     exit_code, logger = _run_main(failing)
     # The exception code.
     self.assertEqual(exit_code, ct.CODE_EXCEPTION)
+    # Verify the intended failure reached the log before the writer drained.
+    self.assertTrue(any("RuntimeError: start failed" in call.args[0] for call in logger.p.call_args_list))
     # The drain is again the last call on the logger, after the lines about the exception.
     self.assertEqual(logger.mock_calls[-1], mock.call._shutdown_log_writer())
 

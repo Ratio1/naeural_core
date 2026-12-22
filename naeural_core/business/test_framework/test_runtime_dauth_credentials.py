@@ -2,6 +2,7 @@
 
 import base64
 import os
+import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -10,13 +11,17 @@ from unittest.mock import Mock, patch
 
 from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin
 from naeural_core.business.base.web_app.base_web_app_plugin import BaseWebAppPlugin
+from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin, ngrok
+from naeural_core.config.config_manager import ConfigManager
 from naeural_core.config.runtime_dauth_credentials import (
-  DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials, dauth_redaction_values, node_mqtt_parameters,
+  DAUTH_CREDENTIALS_KEY, STARTUP_CREDENTIAL_ENV_NAMES, RuntimeDauthCredentials,
+  dauth_redaction_values, get_node_local_credential, node_mqtt_parameters, resolve_minio_credential_refs,
 )
 from naeural_core.serving.base.base_serving_process import ModelServingProcess
 from naeural_core.utils.process_credentials import (
   child_environment, redact_command, redact_environment_value, remove_credential_aliases,
 )
+from ratio1.logging.base_logger import BaseLogger
 
 
 def _mqtt_grant(password, **values):
@@ -44,6 +49,181 @@ def _mqtt_grant(password, **values):
 
 class TestRuntimeDauthCredentials(unittest.TestCase):
   """Check credential custody across local bootstrap and new grant generations."""
+
+  def test_all_startup_credentials_move_without_extending_dauth_grants(self):
+    """Exercise the SDK-backed Core path with local, retired and granted values.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_all_startup_credentials_move_without_extending_dauth_grants').run()  # doctest: +SKIP
+    """
+    oracle = 'EE_ORACLE_R1FS_SECRET'
+    env = {name: 'synthetic-' + name for name in STARTUP_CREDENTIAL_ENV_NAMES - {oracle}}
+    env.update(live_marker='preserved', INFERENCE_API_TOKEN='synthetic-inference-a, synthetic-inference-b',
+               EE_NGROK_AUTH_TOKEN='', ee_hf_token='synthetic-unused-case')
+    dotenv = {'EE_HF_TOKEN': 'synthetic-dotenv', oracle: 'synthetic-oracle', 'FILE_MARKER': 'preserved'}
+    with patch.dict(os.environ, env, clear=True), patch('ratio1.bc.base.BaseBlockEngine.capture_startup_oracle_secret') as capture:
+      runtime = RuntimeDauthCredentials(private_startup=True, dotenv=dotenv)
+      shmem = {DAUTH_CREDENTIALS_KEY: runtime}
+      self.assertEqual(capture.call_args.kwargs['dotenv_value'], dotenv[oracle])  # Oracle custody goes directly to SDK.
+      self.assertEqual(dict(os.environ), {'live_marker': 'preserved', 'FILE_MARKER': 'preserved'})
+      self.assertEqual(get_node_local_credential(shmem, 'EE_HF_TOKEN'), dotenv['EE_HF_TOKEN'])
+      self.assertEqual(get_node_local_credential(shmem, 'EE_NGROK_AUTH_TOKEN', 'default'), '')
+      self.assertIsNone(get_node_local_credential(shmem, oracle))
+      self.assertIsNone(get_node_local_credential(shmem, 'EE_MQTT'))
+      self.assertIsNone(runtime.get('EE_HF_TOKEN'))  # Local service accounts never become grants.
+      settings = runtime.accept(_mqtt_grant('synthetic-rotated-mqtt', EE_HF_TOKEN='synthetic-unexpected-remote'))
+      self.assertNotIn('EE_HF_TOKEN', settings)  # A signed extra cannot re-export or change the local value.
+      self.assertEqual(get_node_local_credential(shmem, 'EE_HF_TOKEN'), dotenv['EE_HF_TOKEN'])
+      self.assertEqual(runtime.get('EE_MQTT'), 'synthetic-rotated-mqtt')
+      aliases = {'COPY_A': env['EE_HF_TOKEN'], 'COPY_B': env['ee_hf_token'], 'COPY_C': 'synthetic-inference-b'}
+      self.assertEqual(child_environment(aliases, extra_values=runtime.redaction_values()), {})
+
+  def test_scoped_serving_and_minio_references(self):
+    """Verify worker access and storage-only expansion of exact references.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_scoped_serving_and_minio_references').run()  # doctest: +SKIP
+    """
+    worker = SimpleNamespace(STARTUP_CREDENTIAL_NAMES=('EE_HF_TOKEN',),
+                             _startup_local_credentials={'EE_HF_TOKEN': 'synthetic-worker'})
+    lookup = MethodType(ModelServingProcess.get_node_local_credential, worker)
+    self.assertEqual(lookup('EE_HF_TOKEN'), 'synthetic-worker')
+    self.assertIsNone(lookup('EE_MQTT'))
+    config = {'ACCESS_KEY': '$EE_MINIO_ACCESS_KEY', 'SECRET_KEY': '$EE_MINIO_MONITOR_SECRET_KEY',
+              'endpoint': 'storage.invalid'}
+    resolved = resolve_minio_credential_refs(config, {'EE_MINIO_ACCESS_KEY': 'synthetic-storage'}.get)
+    self.assertEqual(config['ACCESS_KEY'], '$EE_MINIO_ACCESS_KEY')  # Shared config preserves the reference.
+    self.assertEqual(resolved['ACCESS_KEY'], 'synthetic-storage')
+    self.assertEqual(resolved['SECRET_KEY'], config['SECRET_KEY'])  # Monitor authority stays separate.
+
+  def test_minio_startup_requires_usable_configured_credentials(self):
+    """Validate private uploader credentials before loading streams.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> case.test_minio_startup_requires_usable_configured_credentials()  # doctest: +SKIP
+    """
+    access = "$EE_MINIO_ACCESS_KEY"
+    secret = "$EE_MINIO_SECRET_KEY"
+    for fields, supplied, optional, unavailable in (
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_SECRET_KEY": "synthetic-secret"}, False, True),
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_ACCESS_KEY": "synthetic-access"}, False, True),
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_ACCESS_KEY": " ", "EE_MINIO_SECRET_KEY": "ok"}, True, True),
+      ({"ACCESS_KEY": secret, "SECRET_KEY": secret}, {"EE_MINIO_SECRET_KEY": "synthetic-secret"}, False, True),
+      ({"ACCESS_KEY": "synthetic-direct"}, {}, False, True),
+      ({"ACCESS_KEY": "$EE_CUSTOM_UPLOAD", "SECRET_KEY": "synthetic-direct"}, {"EE_CUSTOM_UPLOAD": " "}, False, True),
+      ({"access_key": access, "secret_key": secret}, {"EE_MINIO_ACCESS_KEY": "ok", "EE_MINIO_SECRET_KEY": "ok"}, False, False),
+      ({"ACCESS_KEY": "", "SECRET_KEY": "", "ENDPOINT": ""}, {}, False, False),
+      ({}, {}, False, False),
+    ):
+      with self.subTest(fields=fields, optional=optional), patch.dict(os.environ, supplied, clear=True):
+        manager = ConfigManager.__new__(ConfigManager)
+        manager._fn_app_config = "config_app.txt"
+        manager.shmem = {DAUTH_CREDENTIALS_KEY: RuntimeDauthCredentials(private_startup=True)}
+        manager.P = Mock()
+        manager.load_streams_configurations = Mock()
+        uploader = {"ENDPOINT": "store.invalid", **fields}
+        manager.log = SimpleNamespace(
+          load_data_json=lambda **_: {"FILE_UPLOAD": {"TYPE": "minio", "CONFIG_UPLOADER": uploader, "OPTIONAL": optional}},
+          replace_secrets=BaseLogger.replace_secrets,
+        )
+        if unavailable and not optional:
+          with self.assertRaisesRegex(ValueError, "Required MinIO uploader credential.*EE_MINIO_"):
+            manager.load()
+          manager.load_streams_configurations.assert_not_called()
+          continue
+        manager.load()
+        manager.load_streams_configurations.assert_called_once()
+        if unavailable:
+          self.assertIs(manager.cfg_app_file_upload["ENABLED"], False)
+          self.assertEqual(manager.cfg_app_file_upload["CONFIG_UPLOADER"], {})
+        else:
+          self.assertEqual(manager.cfg_app_file_upload["CONFIG_UPLOADER"], {"ENDPOINT": "store.invalid", **fields})
+
+  def test_ngrok_debug_and_sdk_errors_keep_startup_token_private(self):
+    """Use the real ngrok startup hook with a private token and debug enabled.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestRuntimeDauthCredentials('test_ngrok_debug_and_sdk_errors_keep_startup_token_private').run()  # doctest: +SKIP
+    """
+    token = 'synthetic-ngrok-startup-token'
+    with patch.dict(os.environ, {'EE_NGROK_AUTH_TOKEN': token}):
+      runtime = RuntimeDauthCredentials(private_startup=True)
+      self.assertNotIn('EE_NGROK_AUTH_TOKEN', os.environ)  # The API must use the private reader.
+
+    plugin = _NgrokMixinPlugin()
+    plugin.cfg_debug_web_app = plugin.cfg_tunnel_engine_enabled = True
+    plugin.cfg_tunnel_engine_parameters = {'NGROK_DOMAIN': 'http://fixture.invalid'}
+    plugin.get_default_tunnel_engine_parameters = plugin.get_default_tunnel_engine_parameters_ngrok
+    plugin.global_shmem = {DAUTH_CREDENTIALS_KEY: runtime}
+    plugin.os_environ = {}  # No environment fallback can satisfy this test.
+    plugin.port, plugin.unique_identification, plugin._signature = 8080, 'ngrok-fixture', 'fixture'
+    plugin.tunnel_engine_initiated = plugin.tunnel_engine_started = False
+    plugin.P = Mock()
+
+    with patch.object(ngrok, 'set_auth_token') as configure, patch.object(ngrok, 'forward') as forward:
+      plugin.maybe_init_tunnel_engine_ngrok()
+      plugin.maybe_start_tunnel_engine_ngrok()
+      configure.assert_called_once_with(token)
+      forward.assert_called_once_with(authtoken=token, addr=8080, domain='fixture.invalid', proto='http')
+      self.assertTrue(plugin.tunnel_engine_started)
+      debug = next(call.args[0] for call in plugin.P.call_args_list if 'Ngrok tunnel kwargs:' in call.args[0])
+      self.assertNotIn('authtoken', debug)  # Keep the route and port without publishing the private argument.
+      self.assertIn('fixture.invalid', debug)
+      self.assertIn('8080', debug)
+
+      for adapter, reset, start in (
+        (configure, 'tunnel_engine_initiated', plugin.maybe_init_tunnel_engine_ngrok),
+        (forward, 'tunnel_engine_started', plugin.maybe_start_tunnel_engine_ngrok),
+      ):
+        setattr(plugin, reset, False)  # Repeat the corresponding normal startup transition.
+        adapter.side_effect = ValueError('Fixture rejected ' + token)
+        try:
+          start()
+        except RuntimeError:
+          report = traceback.format_exc()  # The normal caller can still log the raised error safely.
+          self.assertIn('Fixture rejected [REDACTED]', report)
+          self.assertNotIn(token, report)
+        else:
+          self.fail('Provider failure must still propagate')
+
+    self.assertFalse(plugin.tunnel_engine_started)
+    self.assertTrue(all(token not in call.args[0] for call in plugin.P.call_args_list))
 
   def test_refresh_replaces_remote_grants_with_only_optional_git_fallback(self):
     """A fresh worker role clears oracle grants, including locally provisioned fallback."""

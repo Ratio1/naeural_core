@@ -6,6 +6,7 @@
 import numpy as np
 from shapely import geometry
 from naeural_core.business import utils
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -871,7 +872,8 @@ class _GenericUtilsApiMixin(_UtilsBaseMixin):
     eng_id = 'chat_eng_' + user
     eng = self.obj_cache[eng_id]
     if eng is None:
-      eng = OpenAIApp(persona=persona, user=user, persona_location=personas_folder)
+      api_key = get_node_local_credential(getattr(self, 'global_shmem', None), 'EE_OPENAI')
+      eng = OpenAIApp(persona=persona, user=user, persona_location=personas_folder, api_key=api_key)
       self.obj_cache[eng_id] = eng
     self.P("Executing `{}.ask()` for user '{}' with persona '{}'...".format(eng_id, user, persona))
     t0 = self.time()

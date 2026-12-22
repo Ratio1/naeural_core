@@ -20,7 +20,7 @@ _ORACLE_KEY = dAuth.DAUTH_ORACLE_SECRET_ENV_KEY
 STARTUP_CREDENTIAL_ENV_NAMES = CREDENTIAL_ENV_NAMES | _PRIVATE_KEYS
 SERVING_STARTUP_CREDENTIAL_NAMES = frozenset({'EE_HF_TOKEN', 'HF_TOKEN', 'EE_OPENAI_API_KEY'})
 _LOCAL_KEYS = STARTUP_CREDENTIAL_ENV_NAMES - _PRIVATE_KEYS - {_ORACLE_KEY}  # Grants and oracle custody stay separate.
-_MINIO_TRANSFER_FIELDS = {'ACCESS_KEY': 'EE_MINIO_ACCESS_KEY', 'SECRET_KEY': 'EE_MINIO_SECRET_KEY'}
+MINIO_TRANSFER_CREDENTIAL_FIELDS = {'ACCESS_KEY': 'EE_MINIO_ACCESS_KEY', 'SECRET_KEY': 'EE_MINIO_SECRET_KEY'}
 _TUNNEL_PREFIX = "EE_CLOUDFLARE_TOKEN_"
 MQTT_PASSWORD_REF = "$EE_MQTT"
 GIT_TOKEN_REF = "$EE_GITVER"
@@ -634,7 +634,7 @@ def resolve_minio_credential_refs(settings, lookup):
   """
   resolved = settings.copy()  # Shared config must keep its references after use.
   for field in resolved:
-    name = _MINIO_TRANSFER_FIELDS.get(field.upper())
+    name = MINIO_TRANSFER_CREDENTIAL_FIELDS.get(field.upper())
     if name and resolved[field] == '$' + name:
       resolved[field] = lookup(name)  # Only the stock field can ask for its matching credential.
   return resolved

@@ -1,10 +1,12 @@
 import importlib.util
+import os
 import tempfile
 import unittest
 
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
 from ratio1.const import BASE_CT
 
@@ -22,6 +24,7 @@ for _key in (
 from naeural_core import constants as ct
 from naeural_core.business.deployment_lifecycle import DeploymentLifecycle, SERVICE_KEY
 from naeural_core.config.config_manager import ConfigManager
+from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials
 from naeural_core.config.runtime_secret_resolution import (
   DAUTH_SECRET_PLACEHOLDER,
   RuntimeSecretResolutionError,
@@ -272,6 +275,61 @@ class OrchestratorRuntimeSecretTests(unittest.TestCase):
     with orchestrator._runtime_config_lock:
       orchestrator._current_dct_config_streams = deepcopy(streams)
     orchestrator._reconcile_runtime_streams(streams)
+
+  def test_only_supported_startup_fields_keep_private_references(self):
+    """Publish references to authorized readers and block general interpolation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> case.test_only_supported_startup_fields_keep_private_references()  # doctest: +SKIP
+    """
+    node = self._make_orchestrator([])
+    node._app_shmem = {DAUTH_CREDENTIALS_KEY: RuntimeDauthCredentials(private_startup=True)}
+    serving = {"HF_TOKEN": "$EE_HF_TOKEN", "OPENAI_API_KEY": "$EE_OPENAI_API_KEY"}
+    ordinary = {
+      "AI_ENGINE": ["aspire_analyzer", "llm_ext"],
+      "STARTUP_AI_ENGINE_PARAMS": {"aspire_analyzer": {"HF_TOKEN": "$EE_HF_TOKEN"},
+                                   "llm_ext": {"OPENAI_API_KEY": "$EE_OPENAI_API_KEY"}},
+      "INFERENCE_AI_ENGINE_PARAMS": serving,
+    }
+    streams = {"fixture": {
+      "NAME": "fixture",
+      "URL": "$EE_HF_TOKEN",
+      "PLUGINS": [
+        {"SIGNATURE": "ASPIRE_API", "INSTANCES": [{"STARTUP_AI_ENGINE_PARAMS": serving}, ordinary]},
+        {"SIGNATURE": "CONTAINER_APP_RUNNER", "INSTANCES": [{"ENV": {"APP": "$EE_PUBLIC_APP", **serving}}]},
+        {"SIGNATURE": "WORKER_APP_RUNNER", "INSTANCES": [{"ENV": {"HF_TOKEN": "$HF_TOKEN"}}]},
+        {"SIGNATURE": "VLLM_AGENT", "INSTANCES": [{"HUGGINGFACE_API_TOKEN": "$EE_HF_TOKEN"}]},
+      ],
+    }}
+    # A late environment copy must not restore access through generic interpolation.
+    with patch.dict(os.environ, EE_HF_TOKEN="synthetic-wrong-source", EE_PUBLIC_APP="public"):
+      self._set_canonical(node, streams)
+      self._set_canonical(node, streams)
+      capture = node._get_capture_streams_snapshot()["fixture"]
+      legacy = build_runtime_pipeline_config(streams["fixture"])
+    runtime = node._get_runtime_streams_snapshot()["fixture"]
+    aspire, car, war, vllm = [plugin["INSTANCES"] for plugin in runtime["PLUGINS"]]
+    self.assertEqual(aspire[0]["STARTUP_AI_ENGINE_PARAMS"], serving)
+    self.assertEqual(aspire[1]["STARTUP_AI_ENGINE_PARAMS"], ordinary["STARTUP_AI_ENGINE_PARAMS"])
+    self.assertEqual(aspire[1]["INFERENCE_AI_ENGINE_PARAMS"], {"HF_TOKEN": None, "OPENAI_API_KEY": None})
+    self.assertEqual(car[0]["ENV"], {"APP": "public", "HF_TOKEN": None, "OPENAI_API_KEY": None})
+    self.assertIsNone(war[0]["ENV"]["HF_TOKEN"])
+    self.assertEqual(vllm[0]["HUGGINGFACE_API_TOKEN"], "$EE_HF_TOKEN")
+    self.assertIsNone(capture["URL"])
+    self.assertEqual(capture["PLUGINS"], streams["fixture"]["PLUGINS"])
+    self.assertEqual(legacy["URL"], "synthetic-wrong-source")
+    self.assertEqual(sum("reference $EE_HF_TOKEN" in message for message in node._messages), 1)
+    self.assertNotIn("synthetic-wrong-source", repr((runtime, node._messages)))
+    self.assertEqual(node.get_pipelines_view(), list(streams.values()))
 
   def test_definitive_secret_failure_reports_safe_lifecycle_error(self):
     failures = []

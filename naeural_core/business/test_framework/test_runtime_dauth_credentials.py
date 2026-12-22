@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin
 from naeural_core.business.base.web_app.base_web_app_plugin import BaseWebAppPlugin
 from naeural_core.business.mixins_libs.ngrok_mixin import _NgrokMixinPlugin, ngrok
+from naeural_core.config.config_manager import ConfigManager
 from naeural_core.config.runtime_dauth_credentials import (
   DAUTH_CREDENTIALS_KEY, STARTUP_CREDENTIAL_ENV_NAMES, RuntimeDauthCredentials,
   dauth_redaction_values, get_node_local_credential, node_mqtt_parameters, resolve_minio_credential_refs,
@@ -20,6 +21,7 @@ from naeural_core.serving.base.base_serving_process import ModelServingProcess
 from naeural_core.utils.process_credentials import (
   child_environment, redact_command, redact_environment_value, remove_credential_aliases,
 )
+from ratio1.logging.base_logger import BaseLogger
 
 
 def _mqtt_grant(password, **values):
@@ -111,6 +113,58 @@ class TestRuntimeDauthCredentials(unittest.TestCase):
     self.assertEqual(config['ACCESS_KEY'], '$EE_MINIO_ACCESS_KEY')  # Shared config preserves the reference.
     self.assertEqual(resolved['ACCESS_KEY'], 'synthetic-storage')
     self.assertEqual(resolved['SECRET_KEY'], config['SECRET_KEY'])  # Monitor authority stays separate.
+
+  def test_minio_startup_requires_usable_configured_credentials(self):
+    """Validate private uploader credentials before loading streams.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> case.test_minio_startup_requires_usable_configured_credentials()  # doctest: +SKIP
+    """
+    access = "$EE_MINIO_ACCESS_KEY"
+    secret = "$EE_MINIO_SECRET_KEY"
+    for fields, supplied, optional, unavailable in (
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_SECRET_KEY": "synthetic-secret"}, False, True),
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_ACCESS_KEY": "synthetic-access"}, False, True),
+      ({"ACCESS_KEY": access, "SECRET_KEY": secret}, {"EE_MINIO_ACCESS_KEY": " ", "EE_MINIO_SECRET_KEY": "ok"}, True, True),
+      ({"ACCESS_KEY": secret, "SECRET_KEY": secret}, {"EE_MINIO_SECRET_KEY": "synthetic-secret"}, False, True),
+      ({"ACCESS_KEY": "synthetic-direct"}, {}, False, True),
+      ({"ACCESS_KEY": "$EE_CUSTOM_UPLOAD", "SECRET_KEY": "synthetic-direct"}, {"EE_CUSTOM_UPLOAD": " "}, False, True),
+      ({"access_key": access, "secret_key": secret}, {"EE_MINIO_ACCESS_KEY": "ok", "EE_MINIO_SECRET_KEY": "ok"}, False, False),
+      ({"ACCESS_KEY": "", "SECRET_KEY": "", "ENDPOINT": ""}, {}, False, False),
+      ({}, {}, False, False),
+    ):
+      with self.subTest(fields=fields, optional=optional), patch.dict(os.environ, supplied, clear=True):
+        manager = ConfigManager.__new__(ConfigManager)
+        manager._fn_app_config = "config_app.txt"
+        manager.shmem = {DAUTH_CREDENTIALS_KEY: RuntimeDauthCredentials(private_startup=True)}
+        manager.P = Mock()
+        manager.load_streams_configurations = Mock()
+        uploader = {"ENDPOINT": "store.invalid", **fields}
+        manager.log = SimpleNamespace(
+          load_data_json=lambda **_: {"FILE_UPLOAD": {"TYPE": "minio", "CONFIG_UPLOADER": uploader, "OPTIONAL": optional}},
+          replace_secrets=BaseLogger.replace_secrets,
+        )
+        if unavailable and not optional:
+          with self.assertRaisesRegex(ValueError, "Required MinIO uploader credential.*EE_MINIO_"):
+            manager.load()
+          manager.load_streams_configurations.assert_not_called()
+          continue
+        manager.load()
+        manager.load_streams_configurations.assert_called_once()
+        if unavailable:
+          self.assertIs(manager.cfg_app_file_upload["ENABLED"], False)
+          self.assertEqual(manager.cfg_app_file_upload["CONFIG_UPLOADER"], {})
+        else:
+          self.assertEqual(manager.cfg_app_file_upload["CONFIG_UPLOADER"], {"ENDPOINT": "store.invalid", **fields})
 
   def test_ngrok_debug_and_sdk_errors_keep_startup_token_private(self):
     """Use the real ngrok startup hook with a private token and debug enabled.

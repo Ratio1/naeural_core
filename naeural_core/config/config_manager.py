@@ -18,7 +18,9 @@ from naeural_core import Logger
 from naeural_core.manager import Manager
 from naeural_core.config.mixins import _ConfigManagerCheckMixin
 from naeural_core.config.config_manager_commands import ConfigCommandHandlers
-from naeural_core.config.runtime_dauth_credentials import get_dauth_credentials, node_mqtt_parameters, resolve_minio_credential_refs
+from naeural_core.config.runtime_dauth_credentials import (
+  MINIO_TRANSFER_CREDENTIAL_FIELDS, get_dauth_credentials, node_mqtt_parameters, resolve_minio_credential_refs,
+)
 from naeural_core.business.deployment_lifecycle import DeploymentLifecycle, SERVICE_KEY
 from naeural_core.config.runtime_secret_resolution import (
   overlay_canonical_secret_references,
@@ -674,9 +676,10 @@ class ConfigManager(
     Notes
     -----
     An exact legacy stock MinIO mapping counts as optional unless explicitly
-    overridden. If an optional uploader references a missing or empty value,
-    its mapping is disabled and cleared before resolving required settings,
-    including MQTT.
+    overridden. If an optional uploader references an unavailable value, its
+    mapping is disabled before required settings are checked. Private MinIO
+    references must match the configured credential field and have a nonblank
+    value. Successful validation leaves those references in the configuration.
     """
     # loads `config_app.txt` json available in `_data/box...`
     self.P("Loading '{}' from local cache...".format(self._fn_app_config), color='b')
@@ -702,14 +705,39 @@ class ConfigManager(
       }
       # The existing default worker config is also optional when loaded from a previous cache.
       optional = upload.get("OPTIONAL", stock_minio) is True
-      available = uploader
+      missing_private = set()
+      private_names = ()
       if isinstance(uploader, dict) and upload.get(ct.TYPE) == 'minio' and credentials is not None and credentials.private_startup_enabled:
-        available = resolve_minio_credential_refs(uploader, credentials.get_local)  # Validate the optional store without exposing it in config.
-      if optional and isinstance(available, dict) and any(
-        (value != uploader[field] and not value)
-        or (isinstance(value, str) and value.startswith("$EE_") and not os.environ.get(value[1:]))
-        for field, value in available.items()
-      ):
+        private_names = credentials.deferred_env_keys
+        available = resolve_minio_credential_refs(uploader, credentials.get_local)  # Check a detached copy.
+        for field, reference in uploader.items():
+          if isinstance(reference, str) and reference.startswith("$") and reference[1:].upper() in private_names:
+            value = available[field]
+            if value == reference or not isinstance(value, str) or not value.strip() or "\0" in value:
+              missing_private.add(reference[1:].upper())  # Wrong-field, absent and blank refs are unavailable.
+        normalized = {field.upper(): value for field, value in available.items()}  # Match the backend's field casing.
+        configured = any(
+          value.strip() if isinstance(value, str) else value is not None
+          for value in (normalized.get(field) for field in ("ENDPOINT", *MINIO_TRANSFER_CREDENTIAL_FIELDS))
+        )
+        if configured and MINIO_TRANSFER_CREDENTIAL_FIELDS.keys() & normalized.keys():
+          # An empty template or a per-upload account has no node credentials to validate.
+          for field, name in MINIO_TRANSFER_CREDENTIAL_FIELDS.items():
+            value = normalized.get(field)
+            if isinstance(value, str) and value.startswith("$EE_") and value[1:].upper() not in private_names:
+              value = os.environ.get(value[1:])
+              if value is None:
+                continue  # Keep the existing missing-variable diagnostic for ordinary references.
+            if not isinstance(value, str) or not value.strip() or "\0" in value:
+              missing_private.add(name)  # A directly configured credential field must also have a usable value.
+        if missing_private and not optional and upload.get("ENABLED", True):
+          names = ", ".join(sorted(missing_private))
+          raise ValueError(f"Required MinIO uploader credential unavailable or unsupported: {names}. "
+                           "Configure the matching startup credential for each uploader field.")
+      if optional and isinstance(uploader, dict) and (missing_private or any(
+        isinstance(value, str) and value.startswith("$EE_") and value[1:].upper() not in private_names
+        and not os.environ.get(value[1:]) for value in uploader.values()
+      )):
         # Leave a disabled config for the filesystem manager and strip unresolved uploader-only settings.
         upload.update(ENABLED=False, CONFIG_UPLOADER={})
     if credentials is None:

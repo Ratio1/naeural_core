@@ -11,7 +11,8 @@ from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 from naeural_core.utils.process_credentials import (
-  child_environment, configured_credential_env_names, credential_env_names, redact_command, redact_environment_value,
+  child_environment, configured_credential_env_names, configured_credential_values, credential_env_names,
+  redact_command, redact_credential_output, redact_environment_value,
 )
 
 
@@ -567,6 +568,24 @@ class TestTunnelShutdownHardening(unittest.TestCase):
     # Retain short overlaps inside ordinary command words while masking complete components.
     self.assertEqual(redact_command("echo 8088 0 PATH=origin/0/next", {"EE_GITVER": "0"}),
                      "echo 8088 [REDACTED] PATH=[REDACTED]")
+
+  def test_minio_monitor_credentials_are_isolated_and_redacted(self):
+    """Keep monitor credentials and their aliases out of tunnel children and diagnostics.
+
+    The supervisor still needs the original values to sign usage requests.
+    The reporter ID and endpoint remain ordinary inherited settings.
+    """
+    safe = {"EE_MINIO_MONITOR_REPORTER": "node-a", "EE_MINIO_MONITOR_ENDPOINT": "storage.invalid"}
+    for name in ("EE_MINIO_MONITOR_ACCESS_KEY", "EE_MINIO_MONITOR_SECRET_KEY"):
+      with self.subTest(name=name):
+        value = "synthetic-monitor-value"
+        parent = {**safe, name: value, "COPY": value, "ROUTE": f"prefix/{value}/suffix"}
+        self.assertEqual(child_environment(parent), safe)
+        self.assertEqual(parent[name], value)
+        self.assertEqual(redact_command(f"tool {value}", parent), "tool [REDACTED]")
+        credentials = configured_credential_values(parent)
+        self.assertEqual(redact_credential_output(f"received {value}", credentials), "received [REDACTED]")
+        self.assertEqual(redact_environment_value(parent["ROUTE"], credentials), "prefix/[REDACTED]/suffix")
 
   def test_inference_token_list_uses_existing_credential_boundaries(self):
     """Protect configured inference entries and IPinfo aliases independently.

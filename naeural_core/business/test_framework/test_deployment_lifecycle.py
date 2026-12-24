@@ -1436,20 +1436,42 @@ class DeploymentLifecycleTest(unittest.TestCase):
     self.assertTrue(self.lifecycle.records["move|retire"]["active"])
     return prior, dict(retirement, operation_id="delete")
 
-  def test_fresh_retirement_rechecks_the_exact_previously_stopped_placement(self):
+  def test_fresh_retirement_reuses_the_exact_previously_stopped_placement(self):
+    """Publish a new receipt for an intact persisted stop.
+
+    A fresh retirement after a worker reload keeps the matching component and
+    carries its verified stop into the new operation without orphan cleanup.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> DeploymentLifecycleTest().test_fresh_retirement_reuses_the_exact_previously_stopped_placement()  # doctest: +SKIP
+    """
     _, deletion = self.stopped_placement_journal()
     self.lifecycle = DeploymentLifecycle(self.path, "node")
-    self.assertTrue(self.lifecycle.retire("app", {}, deletion, "oracle", True))
-    cleaned = []
-    self.lifecycle._cleanup = lambda *args: cleaned.append(args) or False
-    self.publish()
-    self.assertEqual(self.lifecycle.records["delete|retire"]["status"], "stopping")
-    self.lifecycle._cleanup = lambda *args: cleaned.append(args) or True
-    self.publish()
-    self.assertTrue(cleaned)
+    with patch.object(self.lifecycle, "_save", side_effect=OSError("retirement write failed")):
+      with self.assertRaises(OSError):
+        self.lifecycle.retire("app", {}, deletion, "oracle", True)
+    self.assertTrue(self.lifecycle.records["move|retire"]["active"])  # Prior proof remains usable after a failed commit.
+    self.assertNotIn("delete|retire", self.lifecycle.records)
+    with patch.object(self.lifecycle, "_save", wraps=self.lifecycle._save) as save:
+      self.assertTrue(self.lifecycle.retire("app", {}, deletion, "oracle", True))
+      self.assertEqual(save.call_count, 1)  # Demote the previous owner and persist the new proof together.
+    self.lifecycle = DeploymentLifecycle(self.path, "node")  # The worker may exit before its first publication.
+    self.lifecycle._cleanup = Mock(return_value=False)  # Native plugins no longer have an object to reap.
+    receipt = self.publish()
     row = self.lifecycle.records["delete|retire"]
     self.assertEqual((row["status"], [(i["instance_id"], i["status"]) for i in row["instances"]]),
                      ("stopped", [("worker", "stopped")]))
+    self.assertEqual((receipt["operation_id"], receipt["status"]), ("delete", "stopped"))
+    self.lifecycle._cleanup.assert_not_called()
     self.assertTrue(row["active"])
     self.assertFalse(self.lifecycle.records["move|retire"]["active"])
 
@@ -1463,7 +1485,7 @@ class DeploymentLifecycleTest(unittest.TestCase):
     old_sequence = self.lifecycle.records["delete|retire"]["sequence"]
     self.lifecycle = DeploymentLifecycle(self.path, "node")
     self.assertTrue(self.lifecycle.retire("app", {}, deletion, "oracle", True))
-    self.lifecycle._cleanup = lambda *args: True
+    self.lifecycle._cleanup = Mock(return_value=False)
     for _ in range(3):
       self.publish()
     row = self.lifecycle.records["delete|retire"]
@@ -1471,6 +1493,7 @@ class DeploymentLifecycleTest(unittest.TestCase):
     self.assertNotIn("error", row)
     self.assertGreater(row["sequence"], old_sequence)
     self.assertTrue(self.lifecycle.records["create|deploy"]["aborted"])
+    self.lifecycle._cleanup.assert_not_called()
 
   def test_incomplete_or_unrelated_historical_retirement_cannot_authorize_shutdown(self):
     prior, deletion = self.stopped_placement_journal()
@@ -2136,6 +2159,210 @@ class ProtectedChainStoreTest(unittest.TestCase):
 
 
 class DeploymentCommandTest(unittest.TestCase):
+  def test_repeated_retirement_through_config_handler(self):
+    """Reuse a clean native stop and recheck a restarted local component.
+
+    Send normal retirement commands through the worker's config handler.
+    Exercise an absent, a stale, and a restarted instance after config removal.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> DeploymentCommandTest().test_repeated_retirement_through_config_handler()  # doctest: +SKIP
+    """
+    for runtime_state in ("absent", "stale", "inactive-alias", "restarted", "constructing", "different-component"):
+      with self.subTest(runtime_state=runtime_state):
+        lifecycle = DeploymentLifecycleTest()
+        lifecycle.setUp()
+        self.addCleanup(lifecycle.doCleanups)
+        service = lifecycle.lifecycle
+        prior = config(revision=1)  # Start the original tracked native worker.
+        prior["DEEPLOY_OPERATION"].update(operation_id="create", job_id=7)
+        prior["DEEPLOY_SPECS"] = dict(job_id=7, revision=1)
+        self.assertTrue(service.admit(prior, "oracle", True))
+        runtime = plugin(ready=True)
+        runtime.get_stream_id = lambda: "app"
+        runtime.get_signature = lambda: "WORKER"
+        runtime.get_instance_id = lambda: "worker"
+        image_id = "sha256:" + "a" * 64
+        runtime.get_deployment_runtime_artifacts = lambda: {"image_id": image_id}
+        service.attach(prior, "WORKER", "worker", runtime)
+        harness = self.harness(service, prior, runtime)
+        stop = config("retire", "retire", 1)
+        stop["DEEPLOY_OPERATION"].update(operation_id="move", job_id=7, expected_previous_operation_id="create")
+        harness.update_config_stream(self.command(stop), "oracle-id", "session")
+        self.assertNotIn("app", harness.dct_config_streams)
+        runtime.thread.is_alive = lambda: False  # The first stop observes native thread exit and cleanup.
+        runtime._deployment_cleanup_complete = True
+        self.assertEqual(lifecycle.publish()["status"], "stopped")
+        self.assertFalse(service.plugins)  # Confirmed cleanup releases all journal aliases.
+
+        if runtime_state in ("absent", "inactive-alias"):
+          harness.owner._business_manager.current_instances.clear()
+          if runtime_state == "inactive-alias":
+            service.attach(prior, "WORKER", "worker", None)  # Simulate a leftover binding from the inactive attempt.
+        elif runtime_state in ("restarted", "different-component"):
+          new_runtime = plugin(ready=True)  # An untracked instance can survive direct config removal.
+          new_runtime.get_stream_id = runtime.get_stream_id
+          new_runtime.get_signature = runtime.get_signature
+          new_runtime.get_instance_id = (lambda: "different") if runtime_state == "different-component" else runtime.get_instance_id
+          harness.owner._business_manager.current_instances["instance"] = new_runtime
+        elif runtime_state == "constructing":
+          harness.owner._business_manager.current_instances.clear()
+          service.attach(stop, "WORKER", "worker", None)  # An active binding without a runtime is not exit evidence.
+        stop["DEEPLOY_OPERATION"]["operation_id"] = "delete"
+        harness.update_config_stream(self.command(stop), "oracle-id", "session")
+        first = lifecycle.publish()
+        expected = {"restarted": "stopping", "constructing": "stopping", "different-component": "failed"}
+        self.assertEqual((first["operation_id"], first["status"]), ("delete", expected.get(runtime_state, "stopped")))
+        if runtime_state == "restarted":
+          new_runtime.thread.is_alive = lambda: False  # This is fresh cleanup evidence from the replacement.
+          new_runtime._deployment_cleanup_complete = True
+          self.assertEqual(lifecycle.publish()["status"], "stopped")
+        elif runtime_state == "different-component":
+          self.assertTrue(service.records["move|retire"]["active"])
+          self.assertFalse(service.plugins)  # A mismatched component does not belong to this retirement.
+        elif runtime_state != "constructing":
+          self.assertEqual(first["instances"][0]["runtime_artifacts"], {"image_id": image_id})
+          harness.update_config_stream(self.command(stop), "oracle-id", "session")
+          self.assertFalse(any(key == "delete|retire" for key, _, _ in service.plugins))  # Duplicate delivery cannot re-adopt.
+          self.assertEqual(service.records["delete|retire"]["sequence"], first["sequence"])
+          stop["DEEPLOY_OPERATION"]["operation_id"] = "delete-again"
+          harness.update_config_stream(self.command(stop), "oracle-id", "session")
+          self.assertEqual(lifecycle.publish()["status"], "stopped")  # The same proof survives successive retirements.
+
+  def test_same_worker_force_edit_leaves_an_inactive_runtime_alias(self):
+    """Reuse a confirmed retirement after a native Force replacement.
+
+    Replay the replacement and two retirements through the config command
+    handler. A historical runtime alias may remain in the journal after
+    BusinessManager removes the original object.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> DeploymentCommandTest().test_same_worker_force_edit_leaves_an_inactive_runtime_alias()  # doctest: +SKIP
+    """
+    for evidence in ("exited", "live", "unstarted", "missing_cleanup"):
+      with self.subTest(evidence=evidence):
+        lifecycle = DeploymentLifecycleTest()
+        lifecycle.setUp()
+        self.addCleanup(lifecycle.doCleanups)
+        service = lifecycle.lifecycle
+        original = config(revision=1)  # Use one local component in successive tracked deployments.
+        original["DEEPLOY_OPERATION"].update(operation_id="create", job_id=7)
+        original.update(OWNER="owner", DEEPLOY_SPECS={"job_id": 7, "revision": 1})
+        self.assertTrue(service.admit(original, "oracle", True))
+        old = plugin(ready=True, stopped=True)
+        exit_old = threading.Event()
+        old.thread = threading.Thread(target=exit_old.wait, daemon=True)
+        if evidence != "unstarted":
+          old.thread.start()
+          self.addCleanup(old.thread.join, 2)
+          self.addCleanup(exit_old.set)
+        service.attach(original, "WORKER", "worker", old)
+        harness = self.harness(service, original, old)
+        harness.owner.bc = SimpleNamespace(node_address_to_eth_address=lambda _: "eth", get_eth_oracles=lambda: ["eth"])
+        harness.P = harness._create_notification = lambda *args, **kwargs: None
+        harness._check_duplicate_last = lambda **kwargs: False
+        harness.keep_good_stream = lambda pipeline: pipeline
+        harness._save_stream_config = lambda pipeline: None
+        harness._apply_delta_to_config = lambda base, delta: dict(base, **delta)
+        replacement = deepcopy(original)
+        replacement["DEEPLOY_OPERATION"].update(action=module.FORCE_EDIT_START, operation_id="force", revision=2)
+        replacement["DEEPLOY_SPECS"].update(revision=2, secret_revision="force:deploy")
+        harness.update_config_stream(self.command(replacement), "oracle-id", "session")
+        self.assertFalse(service.records["create|deploy"]["active"])
+        self.assertTrue(service.records["force|deploy"]["force_edit"])
+        if evidence in ("exited", "missing_cleanup"):
+          exit_old.set()  # The old native worker exited before the replacement started.
+          old.thread.join(2)
+          self.assertFalse(old.thread.is_alive())
+        old._deployment_cleanup_complete = evidence != "missing_cleanup"
+        current = plugin(ready=True)
+        current.get_stream_id = lambda: "app"
+        current.get_signature = lambda: "WORKER"
+        current.get_instance_id = lambda: "worker"
+        service.attach(harness.dct_config_streams["app"], "WORKER", "worker", current)
+        harness.owner._business_manager.current_instances["instance"] = current  # BusinessManager replaced the old object.
+        retire = config("retire", "retire", 2)
+        retire["DEEPLOY_OPERATION"].update(operation_id="move", job_id=7, expected_previous_operation_id="force")
+        harness.update_config_stream(self.command(retire), "oracle-id", "session")
+        self.assertNotIn("app", harness.dct_config_streams)
+        self.assertEqual(lifecycle.publish()["status"], "stopping")  # The replacement still has a live instance.
+        current.thread.is_alive = lambda: False
+        current._deployment_cleanup_complete = True
+        self.assertEqual(lifecycle.publish()["status"], "stopped")
+        self.assertEqual(service.plugins, {("create|deploy", "WORKER", "worker"): old})  # Only the historical object remains.
+        harness.owner._business_manager.current_instances.clear()
+
+        retire["DEEPLOY_OPERATION"]["operation_id"] = "delete"  # Issue a new retirement against the confirmed placement.
+        harness.update_config_stream(self.command(retire), "oracle-id", "session")
+        receipt = lifecycle.publish()
+        self.assertEqual(receipt["operation_id"], "delete")
+        self.assertEqual(receipt["status"], "stopped" if evidence == "exited" else "stopping")
+        self.assertEqual(service.records["delete|retire"]["retired_operation_id"], "force")
+
+  def test_same_revision_restore_requires_a_new_retirement_proof(self):
+    """Keep old stop proof from acknowledging a restored deployment.
+
+    Restore the same component and revision under a new tracked attempt. Send
+    retirements for both the original and the restored placement to the handler.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> DeploymentCommandTest().test_same_revision_restore_requires_a_new_retirement_proof()  # doctest: +SKIP
+    """
+    lifecycle = DeploymentLifecycleTest()
+    lifecycle.setUp()
+    self.addCleanup(lifecycle.doCleanups)
+    prior, deletion = lifecycle.stopped_placement_journal()
+    service = lifecycle.lifecycle
+    restored = deepcopy(prior)
+    restored["DEEPLOY_OPERATION"].update(attempt="restore", operation_id="restore-same-revision")
+    self.assertTrue(service.admit(restored, "oracle", True))  # The new attempt owns the old content and instance ID.
+    runtime = plugin(ready=True)
+    runtime.get_stream_id = lambda: "app"
+    runtime.get_signature = lambda: "WORKER"
+    runtime.get_instance_id = lambda: "worker"
+    service.attach(restored, "WORKER", "worker", runtime)
+    harness = self.harness(service, restored, runtime)
+
+    harness.update_config_stream(self.command({"NAME": "app", "DEEPLOY_OPERATION": deletion}), "oracle-id", "session")
+    self.assertIn("app", harness.dct_config_streams)  # The original deployment ID is stale after the restore.
+    self.assertEqual(service.records["delete|retire"]["error"]["code"], "CONFIGURATION_REJECTED")
+    deletion = dict(deletion, operation_id="retire-restored", expected_previous_operation_id="restore-same-revision")
+    harness.update_config_stream(self.command({"NAME": "app", "DEEPLOY_OPERATION": deletion}), "oracle-id", "session")
+    self.assertNotIn("app", harness.dct_config_streams)
+    self.assertEqual(service.records["retire-restored|retire"]["status"], "stopping")
+    lifecycle.publish()
+    self.assertEqual(service.records["retire-restored|retire"]["status"], "stopping")  # The restarted thread is still alive.
+    runtime.thread.is_alive = lambda: False
+    runtime._deployment_cleanup_complete = True
+    self.assertEqual(lifecycle.publish()["status"], "stopped")
+
   def test_scoped_stop_cannot_delete_restoration(self):
     lifecycle = DeploymentLifecycleTest()
     lifecycle.setUp()

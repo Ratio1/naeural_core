@@ -630,7 +630,7 @@ class DeploymentLifecycle:
     return operation["operation_id"] + "|" + operation["attempt"]
 
   def admit(self, config, sender, validated, rejected=False, repair_evidence=None, *, retry_retirement=False,
-            unseen_abort=False, predecessor_key=None):
+            unseen_abort=False, predecessor_key=None, stopped_retirement=None):
     """Persist a command before configuration mutation or plugin construction.
 
     Parameters
@@ -651,6 +651,8 @@ class DeploymentLifecycle:
       The scoped stop handler checked the absence of local config and runtime bindings under the lock.
     predecessor_key : str, optional
       A blank legacy row whose signed predecessor and current local state have been matched under the lock.
+    stopped_retirement : dict, optional
+      The completed local retirement verified by ``retire`` with the admission lock held.
 
     Returns
     -------
@@ -776,6 +778,13 @@ class DeploymentLifecycle:
         if unseen_abort:
           # A job-scoped STOP won admission before any config or runtime binding existed for this attempt.
           current.update(active=False, stop_disposition=NEVER_STARTED, status="stopped")
+        if stopped_retirement is not None:
+          # Save the new receipt and transfer ownership in the same journal write.
+          fields = ("signature", "instance_id", "status", "possibly_started", "process_id", "process_bound",
+                    "source_mode", "runtime_artifacts")
+          current.update(status="stopped", retired_operation_id=operation["expected_previous_operation_id"],
+                         instances=[{field: deepcopy(prior[field]) for field in fields if field in prior}
+                                    for prior in stopped_retirement["instances"]])
       else:
         current = current.copy()  # The transition below only changes top-level fields.
       staged[key] = current
@@ -1452,7 +1461,78 @@ class DeploymentLifecycle:
                   and {(item["signature"], item["instance_id"]) for item in row.get("instances", [])} == identities]
     return len(candidates) == 1 and candidates[0]["operation_id"] == expected
 
-  def retire(self, name, current_config, operation, sender, validated, repair_evidence=None):
+  @staticmethod
+  def _plugin_stop_evidence(plugin):
+    """Read thread exit and workload cleanup evidence from a plugin.
+
+    Native work finishes with its plugin cleanup. External work needs its own
+    stop confirmation. An allocated but unstarted thread supplies no exit proof.
+
+    Parameters
+    ----------
+    plugin : object
+      Runtime object for a business plugin instance.
+
+    Returns
+    -------
+    tuple of bool
+      Whether its thread exited and whether its workload cleanup completed.
+
+    Examples
+    --------
+    >>> DeploymentLifecycle._plugin_stop_evidence(object())
+    (False, False)
+    """
+    thread = getattr(plugin, "thread", None)
+    exited = thread is not None and not thread.is_alive() and getattr(thread, "ident", True) is not None
+    cleanup_flag = ("_deployment_stopped" if getattr(plugin, "_deployment_external_workload", False)
+                    else "_deployment_cleanup_complete")
+    return exited, bool(getattr(plugin, cleanup_flag, False))
+
+  def _has_conflicting_retirement_runtime(self, name, operation, runtime_instances):
+    """Check for same-stream plugin state that invalidates a prior stop.
+
+    A same-worker replacement can leave its old plugin in the journal's
+    runtime map after BusinessManager removes the object. Only an inactive
+    binding with no object, or an object that exited and completed cleanup,
+    can be ignored in that map. The current manager snapshot must still
+    match the retirement.
+
+    Parameters
+    ----------
+    name : str
+      Pipeline name on the worker.
+    operation : dict
+      New retirement whose previous deployment has been matched.
+    runtime_instances : sequence
+      Current plugin objects for this pipeline from BusinessManager.
+
+    Returns
+    -------
+    bool
+      Whether local runtime state requires fresh stop evidence.
+
+    Examples
+    --------
+    >>> lifecycle._has_conflicting_retirement_runtime("app", retirement, [])  # doctest: +SKIP
+    False
+    """
+    for (key, _, _), plugin in self.plugins.items():
+      binding = self.records[key]  # The journal owns each tracked runtime alias.
+      if binding["app_id"] != name:
+        continue  # Other streams cannot supersede the retirement.
+      if binding.get("active"):
+        return True  # Preserve the construction fence even before a plugin is allocated.
+      if plugin is not None and not all(self._plugin_stop_evidence(plugin)):
+        return True  # An inactive record may still own live or unconfirmed work.
+    for plugin in runtime_instances:
+      binding = self.records.get(getattr(plugin, "_deployment_operation_key", None))
+      if (not binding or binding["app_id"] != name or not self._matches_stopped_retirement(binding, operation)
+          or not all(self._plugin_stop_evidence(plugin))):
+        return True  # Only an exited object from a matching retirement is safe to ignore.
+    return False
+
+  def retire(self, name, current_config, operation, sender, validated, repair_evidence=None, *, runtime_instances=()):
     """Bind a retirement to the exact prior revision before stopping anything.
 
     Parameters
@@ -1467,11 +1547,20 @@ class DeploymentLifecycle:
         Authenticated command sender.
     validated : bool
         Transport authorization result.
+    repair_evidence : dict, optional
+        Worker-verified evidence for conditional retirement.
+    runtime_instances : sequence
+        Current plugin objects for this pipeline, sampled under admission.
 
     Returns
     -------
     bool
         Whether removal of the current canonical configuration is authorized.
+
+    Examples
+    --------
+    >>> lifecycle.retire("app", current, stop, sender, True)  # doctest: +SKIP
+    True
     """
     specs = current_config.get("DEEPLOY_SPECS") or {}
     previous = current_config.get(OPERATION_KEY)
@@ -1500,17 +1589,26 @@ class DeploymentLifecycle:
           matches_occupant = (active["operation_id"] == operation.get("expected_previous_operation_id")
                               and active["revision"] == operation["revision"]
                               and (active.get("job_id") is None or str(active["job_id"]) == str(operation.get("job_id"))))
-          if not matches_occupant and (not self._matches_stopped_retirement(active, operation) or any(
-              other is not active and other.get("active") and other.get("app_id") == name for other in self.records.values())):
+          matches_stopped = self._matches_stopped_retirement(active, operation) and not any(
+              other is not active and other.get("active") and other.get("app_id") == name for other in self.records.values())
+          if not (matches_occupant or matches_stopped):
             self.admit(bound, sender, validated, rejected=True)
             return False
+          if matches_stopped and repair_evidence is None:
+            identities = {(instance["signature"], instance["instance_id"]) for instance in active["instances"]}
+            if any((plugin.get_signature(), plugin.get_instance_id()) not in identities for plugin in runtime_instances):
+              self.admit(bound, sender, validated, rejected=True)
+              return False  # The earlier proof cannot authorize cleanup of a different workload.
+            if active.get("node_addr") == self.node_addr and not self._has_conflicting_retirement_runtime(name, operation, runtime_instances):
+              return self.admit(bound, sender, validated, retry_retirement=retry_rejected, stopped_retirement=active)
           previous = active
           bound["PLUGINS"] = [{"SIGNATURE": instance["signature"],
                                "INSTANCES": [{"INSTANCE_ID": instance["instance_id"]}]}
                               for instance in active["instances"]]
         elif retry_rejected:
           return False  # An empty journal cannot turn a previous failed precondition into a successful shutdown.
-      self.admit(bound, sender, validated, repair_evidence=repair_evidence, retry_retirement=retry_rejected)
+      if not self.admit(bound, sender, validated, repair_evidence=repair_evidence, retry_retirement=retry_rejected):
+        return False  # Admission can refuse a reused operation ID for a different job.
       if previous:
         # Persist the original deployment identity even when a later delete revalidates a stopped retirement.
         previous_id = operation.get("expected_previous_operation_id")
@@ -1858,13 +1956,8 @@ class DeploymentLifecycle:
             if self._cleanup(record["app_id"], instance["signature"], instance["instance_id"]):
               instance["status"] = "stopped"
         continue
-      thread = getattr(plugin, "thread", None)
-      # A newly allocated Thread has no ident until start() and supplies no exit evidence.
-      thread_dead = thread is not None and not thread.is_alive() and getattr(thread, "ident", True) is not None
+      thread_dead, stopped = self._plugin_stop_evidence(plugin)
       if record["aborted"]:
-        stopped = getattr(plugin, "_deployment_stopped", False)
-        if not getattr(plugin, "_deployment_external_workload", False):
-          stopped = getattr(plugin, "_deployment_cleanup_complete", False)
         if thread_dead and not stopped and record.get("active", False) and self._cleanup is not None:
           stopped = self._cleanup(record["app_id"], instance["signature"], instance["instance_id"])
           if stopped:

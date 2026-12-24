@@ -59,10 +59,12 @@ worker verifies the job, revision, original tracked deployment and complete
 stopped instance set. New retirement records retain the original deployment ID
 locally. An older journal must contain exactly one matching aborted, inactive
 deployment or restoration with the same instance identities. A worker with
-ambiguous or conflicting evidence keeps the request blocked. A matching worker
-performs cleanup again and signs a new report for the delete. A previously
-rejected request can recover with the same operation ID and a higher report
-sequence after this check.
+ambiguous or conflicting placement evidence keeps the request blocked. When the
+same deployment remains stopped, the worker carries its confirmed per-instance
+evidence into the new operation and signs a fresh report. A current configuration
+or restarted instance follows the ordinary cleanup path for that deployment.
+A previously rejected request can recover with the same operation ID and a
+higher report sequence after this check.
 
 ### Same-host legacy worker inspection
 

@@ -162,15 +162,38 @@ class ConfigCommandHandlers:
           return self.dct_config_streams.get(stream_name, {})
 
         def retire_current(current, retire_operation, evidence=None):
-          # Adopt the runtime and remove its config under the same lock as the final retirement check.
-          if lifecycle.retire(stream_name, current, retire_operation, sender_addr, validated_command, repair_evidence=evidence):
-            manager = self.owner._business_manager
-            if manager is not None:
-              for plugin in list(manager.current_instances.values()):
-                if plugin is not None and plugin.get_stream_id() == stream_name:
-                  tracked_config = {OPERATION_KEY: retire_operation}
-                  lifecycle.attach(tracked_config, plugin.get_signature(), plugin.get_instance_id(), plugin)
-                  plugin._deployment_operation_key = lifecycle.key(retire_operation)
+          """Admit retirement and remove the matching canonical pipeline.
+
+          Observe local runtime bindings while the caller holds the admission lock.
+
+          Parameters
+          ----------
+          current, retire_operation : dict
+              Canonical stream and the authenticated retirement request.
+          evidence : dict, optional
+              Verified worker evidence for conditional retirement.
+
+          Returns
+          -------
+          None
+
+          Examples
+          --------
+          >>> retire_current(current, operation)  # doctest: +SKIP
+          """
+          # Check and adopt the same runtime snapshot under the retirement lock.
+          manager = self.owner._business_manager
+          runtimes = [plugin for plugin in list(manager.current_instances.values())
+                      if plugin is not None and plugin.get_stream_id() == stream_name] if manager is not None else []
+          if lifecycle.retire(stream_name, current, retire_operation, sender_addr, validated_command,
+                              repair_evidence=evidence, runtime_instances=runtimes):
+            key = lifecycle.key(retire_operation)
+            if lifecycle.records[key]["status"] != "stopped":
+              tracked_config = {OPERATION_KEY: retire_operation}
+              for plugin in runtimes:
+                # Only a retirement that still needs proof should adopt runtime objects.
+                lifecycle.attach(tracked_config, plugin.get_signature(), plugin.get_instance_id(), plugin)
+                plugin._deployment_operation_key = key
             if current:
               self.delete_config_stream(stream_name, initiator_id, session_id, verbose=verbose)
 

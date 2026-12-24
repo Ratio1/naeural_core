@@ -1492,9 +1492,11 @@ class DeploymentLifecycle:
   def _has_conflicting_retirement_runtime(self, name, operation, runtime_instances):
     """Check for same-stream plugin state that invalidates a prior stop.
 
-    Runtime aliases can outlive a retirement, including an unused object in
-    BusinessManager after publication. A tracked construction binding or an
-    object without confirmed exit still requires observation.
+    A same-worker replacement can leave its old plugin in the journal's
+    runtime map after BusinessManager removes the object. Only an inactive
+    binding with no object, or an object that exited and completed cleanup,
+    can be ignored in that map. The current manager snapshot must still
+    match the retirement.
 
     Parameters
     ----------
@@ -1515,10 +1517,14 @@ class DeploymentLifecycle:
     >>> lifecycle._has_conflicting_retirement_runtime("app", retirement, [])  # doctest: +SKIP
     False
     """
-    # Inactive attempts cannot construct again. A leftover empty alias from one carries no runtime.
-    if any(self.records[key]["app_id"] == name and (plugin is not None or self.records[key].get("active"))
-           for (key, _, _), plugin in self.plugins.items()):
-      return True
+    for (key, _, _), plugin in self.plugins.items():
+      binding = self.records[key]  # The journal owns each tracked runtime alias.
+      if binding["app_id"] != name:
+        continue  # Other streams cannot supersede the retirement.
+      if binding.get("active"):
+        return True  # Preserve the construction fence even before a plugin is allocated.
+      if plugin is not None and not all(self._plugin_stop_evidence(plugin)):
+        return True  # An inactive record may still own live or unconfirmed work.
     for plugin in runtime_instances:
       binding = self.records.get(getattr(plugin, "_deployment_operation_key", None))
       if (not binding or binding["app_id"] != name or not self._matches_stopped_retirement(binding, operation)
